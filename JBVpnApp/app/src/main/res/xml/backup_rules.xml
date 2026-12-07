@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Токены и ключи не выгружаем в облачный бэкап -->
+    <exclude domain="sharedpref" path="jbvpn_secure.xml"/>
+    <exclude domain="file" path="datastore/"/>
+</full-backup-content>

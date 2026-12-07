@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="jb_bg">#FF05070E</color>
+    <color name="jb_bg_elevated">#FF0B1120</color>
+    <color name="jb_blue">#FF2563EB</color>
+    <color name="jb_violet">#FF8B00FF</color>
+    <color name="jb_pink">#FFFF49DB</color>
+    <color name="ic_launcher_background">#FF000000</color>
+</resources>

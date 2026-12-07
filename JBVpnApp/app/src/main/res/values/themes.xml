@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Тёмная тема окна: показывается до старта Compose (splash / первый кадр) -->
+    <style name="Theme.JBVpn" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/jb_bg</item>
+        <item name="android:statusBarColor">@color/jb_bg</item>
+        <item name="android:navigationBarColor">@color/jb_bg_elevated</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

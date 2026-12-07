@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JB VPN</string>
+
+    <!-- Уведомление о соединении -->
+    <string name="notif_channel_name">Статус соединения</string>
+    <string name="notif_connecting">Подключение…</string>
+    <string name="notif_connected_fmt">%1$s · %2$d:%3$02d</string>
+    <string name="notif_line_fmt">%1$s · ↓%2$s ↑%3$s</string>
+    <string name="notif_blocked">Kill Switch: трафик заблокирован</string>
+    <string name="notif_error">Ошибка подключения</string>
+    <string name="action_disconnect">Отключить</string>
+
+    <!-- Статусы -->
+    <string name="status_connected">ЗАЩИЩЕНО</string>
+    <string name="status_connecting">ПОДКЛЮЧЕНИЕ…</string>
+    <string name="status_disconnected">НЕ ЗАЩИЩЕНО</string>
+    <string name="status_failed">ОШИБКА</string>
+
+    <!-- Плитка быстрых настроек -->
+    <string name="tile_label">JB VPN</string>
+</resources>

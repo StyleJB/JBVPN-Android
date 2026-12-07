@@ -1,0 +1,774 @@
+package com.jbvpn.app.data.net
+
+import com.jbvpn.app.BuildConfig
+import com.jbvpn.app.core.Diag
+import com.jbvpn.app.data.model.Account
+import com.jbvpn.app.data.model.ApiException
+import com.jbvpn.app.data.model.AppConfig
+import com.jbvpn.app.data.model.DeviceInfo
+import com.jbvpn.app.data.model.DevicesInfo
+import com.jbvpn.app.data.model.Json
+import com.jbvpn.app.data.model.Maps
+import com.jbvpn.app.data.model.PwdChangeSent
+import com.jbvpn.app.data.model.PwdChangeState
+import com.jbvpn.app.data.model.ServerDto
+import com.jbvpn.app.data.model.ServerInfo
+import com.jbvpn.app.data.model.Session
+import com.jbvpn.app.data.model.SessionsInfo
+import com.jbvpn.app.data.model.VlessKey
+import com.jbvpn.app.data.store.SecureStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.CertificatePinner
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.json.JSONObject
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
+
+/** Результат /register: либо сразу сессия, либо нужно подтверждение почты. */
+data class RegisterOutcome(
+    val account: Account?,
+    val needVerify: Boolean,
+    val codeSent: Boolean,
+    val mailError: String?,
+    val session: Session?
+)
+
+/** Результат /verify/resend. */
+data class ResendInfo(val codeSent: Boolean, val wait: Int, val mailError: String?)
+
+/** Результат /password/reset — код смены пароля отправлен письмом. */
+data class ResetInfo(val codeSent: Boolean, val wait: Int, val mailError: String?)
+
+/** /password/state — есть ли ещё живой код сброса и сколько ждать до повторной отправки. */
+data class ResetState(val found: Boolean, val wait: Int, val expiresAt: Long)
+
+/** /verify/state — нужен ли код и можно ли подтвердить через Telegram. */
+data class VerifyState(
+    val found: Boolean,
+    val verified: Boolean,
+    val tg: Boolean,
+    val wait: Int
+)
+
+/** Скачанный профиль .ovpn. */
+data class OvpnFile(val data: ByteArray, val filename: String)
+
+/**
+ * Клиент боевого App API (https://jbvpn.art/app/v1).
+ *
+ * Тонкая обёртка над OkHttp; сеть — внутри Dispatchers.IO. Авторизация —
+ * Bearer-токен из SecureStore. Один backend с веб-кабинетом и ботом
+ * (аккаунт/подписка/устройства/платежи — общие).
+ */
+class AppApi(private val store: SecureStore) {
+
+    /**
+     * Отпечаток устройства. Уходит в каждом запросе заголовком
+     * X-JB-Device-FP, чтобы /config вернул ключ ИМЕННО этого слота,
+     * а не первый ключ аккаунта (из-за этого Android и Windows раньше
+     * подключались одним и тем же UUID).
+     */
+    @Volatile
+    var deviceFp: String = ""
+
+    /** Серверный код слота (devices.code), полученный из /device/auto. */
+    @Volatile
+    var deviceCode: String = ""
+
+    companion object {
+        /** База собирается из BuildConfig: "https://jbvpn.art/" -> ".../app/v1". */
+        val BASE: String = BuildConfig.API_BASE_URL.trimEnd('/') + "/app/v1"
+
+        /**
+         * Хосты кабинета по приоритету. Все обслуживают /app/v1 одним и тем же
+         * бэкендом на биллинге, но живут на РАЗНЫХ IP.
+         *
+         * 1.6.50: первым идёт billing.jbvpn.ru (191.223.137.131) — отдельный IP,
+         * не фронт s1. С лога 1.6.49 (realme, LTE) оператор резал все три прежних
+         * входа (jbvpn.art / jbvpn.ru / lk.jbvpn.art указывают на один и тот же
+         * 179.254.95.117), и приложение теряло аккаунт, подписку и каталог узлов,
+         * хотя обычный HTTPS в той же сети проходил. Прямой вход на биллинг эту
+         * единственную точку отказа убирает.
+         *
+         * Дальше — фронт s1 под разными SNI: если у оператора режется конкретный
+         * домен, соседний может остаться живым.
+         */
+        private val HOSTS: List<String> = listOf(
+            // 2053 первым: на мобильных сетях, где оператор режет/тормозит TCP 443
+            // до наших IP, это единственный быстрый вход. Если 2053 закрыт,
+            // приложение уйдёт на 443 и запомнит его как рабочий.
+            "https://billing.jbvpn.ru:2053",
+            "https://billing.jbvpn.ru",
+            BuildConfig.API_BASE_URL.trimEnd('/'),
+            "https://jbvpn.ru",
+            "https://lk.jbvpn.art"
+        ).distinct()
+
+        /**
+         * Хост, который ответил последним. Ставим его первым в следующем запросе:
+         * иначе после блокировки основного домена КАЖДЫЙ вызов платит сначала
+         * таймаут соединения, и приложение выглядит «зависшим».
+         */
+        @Volatile
+        private var preferredHost: String? = null
+
+        /**
+         * Забыть «лучший» хост. Вызывается после смены сети: адрес, который
+         * отвечал на Wi-Fi, на сотовой может быть заблокирован, и запоминать его
+         * первым — значит каждый раз начинать с таймаута.
+         */
+        fun resetPreferredHost() {
+            preferredHost = null
+        }
+
+        /**
+         * Просит систему пустить конкретный UDP-сокет МИМО VPN. Нужен резолверу
+         * ([ResilientDns]): DNS-запросы должны уходить в сеть оператора, а не в
+         * наш же туннель, иначе при мёртвом ядре не разрешается даже lk.jbvpn.art.
+         */
+        @Volatile
+        var protectDatagram: ((java.net.DatagramSocket) -> Boolean)? = null
+
+
+        /**
+         * Просит систему пустить конкретный сокет МИМО VPN (`VpnService.protect`).
+         *
+         * Выставляется службой, пока туннель поднят. Зачем: приложение включено в
+         * свой же раздельный туннель (без этого контрольная проба через TUN врала
+         * бы), поэтому его запросы к нашему API шли внутрь туннеля. Стоило ядру
+         * притормозить или ступени пересобираться — и «учёт устройства» падал с
+         * connection closed/reset (ровно это в отчёте 1.6.10: «учёт устройства не
+         * ответил (null)»). Канал управления (аккаунт, слот устройства, каталог
+         * узлов) обязан работать независимо от состояния туннеля, поэтому его
+         * соединения выпускаются напрямую.
+         *
+         * null — служба не запущена, сокеты обычные.
+         */
+        @Volatile
+        var protectSocket: ((java.net.Socket) -> Boolean)? = null
+    }
+
+    /**
+     * Единый выход при 401 на авторизованном запросе.
+     *
+     * Выставляется один раз (MainActivity): любые данные, полученные с мёртвым
+     * токеном, дальше бессмысленны, а пользователь должен увидеть экран входа
+     * с понятным текстом, а не пустой список и «подписка не активна».
+     */
+    @Volatile
+    var onUnauthorized: ((String) -> Unit)? = null
+
+    /** Сокеты канала управления: напрямую, если служба умеет protect. */
+    private val directFactory = object : SocketFactory() {
+        override fun createSocket(): Socket =
+            Socket().also { s -> runCatching { protectSocket?.invoke(s) } }
+
+        override fun createSocket(host: String, port: Int): Socket =
+            createSocket().also { it.connect(InetSocketAddress(host, port)) }
+
+        override fun createSocket(
+            host: String,
+            port: Int,
+            localHost: InetAddress,
+            localPort: Int
+        ): Socket = createSocket().also {
+            it.bind(InetSocketAddress(localHost, localPort))
+            it.connect(InetSocketAddress(host, port))
+        }
+
+        override fun createSocket(host: InetAddress, port: Int): Socket =
+            createSocket().also { it.connect(InetSocketAddress(host, port)) }
+
+        override fun createSocket(
+            address: InetAddress,
+            port: Int,
+            localAddress: InetAddress,
+            localPort: Int
+        ): Socket = createSocket().also {
+            it.bind(InetSocketAddress(localAddress, localPort))
+            it.connect(InetSocketAddress(address, port))
+        }
+    }
+
+    /**
+     * Пиннинг TLS (SPKI). Первый пин — лист текущего сертификата, остальные —
+     * промежуточные/корневой Let's Encrypt («YE2», «YE1», «Root YE»).
+     *
+     * Зачем несколько: при продлении сертификата меняется только лист, а пин
+     * промежуточного/корневого в цепочке продолжает совпадать — приложение не
+     * ломается раз в 90 дней. Одного листа для пиннинга мало (продление = отказ),
+     * одного CA мало (любой сертификат этого CA подойдёт), вместе — компромисс.
+     *
+     * Пересчитать при смене CA: openssl s_client -connect host:443 -showcerts |
+     *   openssl x509 -pubkey -noout | openssl pkey -pubin -outform der |
+     *   openssl dgst -sha256 -binary | base64
+     */
+    private val certPinner = CertificatePinner.Builder()
+        // 1.6.32: сертификаты перевыпущены (новая цепочка Let's Encrypt:
+        // лист → YE1 → Root YE → ISRG Root X2), а в 1.6.29–1.6.31 оставались пины
+        // прошлой цепочки. Итог: «Certificate pinning failure» на входе, а без
+        // входа не грузились ни подписка, ни список серверов.
+        //
+        // Пины пересчитаны с ЖИВОГО сервера (SPKI → SHA-256 → Base64 — ровно то,
+        // что сравнивает OkHttp). Урок прошлого раза: пинить ЛИСТ нельзя — он
+        // меняется каждые 90 дней, и это запирает всех пользователей. Поэтому
+        // здесь весь набор текущей цепочки: лист (для строгости) + промежуточный
+        // + оба корня. Совпадение с любым сертификатом цепочки = соединение ок,
+        // значит продление листа больше не ломает вход.
+        // Лист jbvpn.art.
+        .add("jbvpn.art", "sha256/guwtPOmeAl2zUBVcI8PRPtQrCtI8fJrXy8zlRxOgqkc=")
+        // Промежуточный Let's Encrypt YE1 и корни — живут годами.
+        .add("jbvpn.art", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
+        .add("jbvpn.art", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=")
+        .add("jbvpn.art", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=")
+        // lk.jbvpn.art — отдельный лист, та же цепочка.
+        .add("lk.jbvpn.art", "sha256/VgWdh6gda8ZhKttlVq0jFLcG7ww5MttJPktjIPAVqnY=")
+        .add("lk.jbvpn.art", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
+        .add("lk.jbvpn.art", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=")
+        .add("lk.jbvpn.art", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=")
+        // jbvpn.ru (резервный вход с 1.6.35): лист CN=jbvpn.ru + YE2 + оба корня.
+        // Считано с живого сервера 30.11.2026. Лист живёт до 11.01.2027, но пин
+        // промежуточного/корневых остаётся валидным и после продления.
+        .add("jbvpn.ru", "sha256/VFZVgz8CMWbZAh+f5je0Qk8GvzPNxpzA+EaUL75nde0=")
+        .add("jbvpn.ru", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
+        .add("jbvpn.ru", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=")
+        .add("jbvpn.ru", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=")
+        // billing.jbvpn.ru (прямой вход на биллинг с 1.6.50): отдельный IP и
+        // отдельный лист. Считано с живого сервера 05.12.2026; промежуточный и
+        // корневые — та же цепочка Let's Encrypt, что и у остальных входов.
+        .add("billing.jbvpn.ru", "sha256/zj5MdKf3bI2ftfK2uRRTHY9cQtViL0ppQ+HpKWgxJxk=")
+        .add("billing.jbvpn.ru", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
+        .add("billing.jbvpn.ru", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=")
+        .add("billing.jbvpn.ru", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=")
+        .build()
+
+    private val http = OkHttpClient.Builder()
+        .certificatePinner(certPinner)
+        .socketFactory(directFactory)
+        // Свой резолвер: системный DNS на мобильных сетях отдаёт «No address
+        // associated with hostname» даже при живом интернете (см. ResilientDns).
+        .dns(ResilientDns)
+        // Таймауты с запасом на мобильную сеть: в отчёте 1.6.53 соединение до
+        // billing:2053 иногда устанавливалось за 6.9 с (оператор теряет первый
+        // SYN). Прежние 6 с обрывали его и создавали ложное «кабинет недоступен».
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    private val jsonType = "application/json; charset=utf-8".toMediaType()
+
+    private fun req(url: String, auth: Boolean = false): Request.Builder {
+        val b = Request.Builder().url(url)
+        if (auth) {
+            val token = store.accessToken?.takeIf { it.isNotBlank() }
+            if (token == null) {
+                // Токена нет, а запрос должен быть авторизованным: сервер ответит
+                // 401. Пишем в журнал — это и есть причина «пустого» интерфейса.
+                Diag.warn("api", "нет токена для ${url.substringAfter("/app/v1")}")
+            } else {
+                b.header("Authorization", "Bearer $token")
+            }
+        }
+        b.header("Accept", "application/json")
+        // Представляемся приложением: кабинет и список сеансов показывают
+        // «приложение JB VPN · Android 14», а не безликий «okhttp».
+        b.header(
+            "User-Agent",
+            "JBVPN-Android/${BuildConfig.VERSION_NAME} (Android ${android.os.Build.VERSION.RELEASE})"
+        )
+        val fp = deviceFp.trim()
+        if (fp.isNotEmpty()) b.header("X-JB-Device-FP", fp)
+        return b
+    }
+
+    private fun parse(resp: Response): JSONObject = resp.use { r ->
+        Json.envelope(r.body?.string().orEmpty())
+    }
+
+    private fun urlOn(host: String, path: String) = host + "/app/v1" + path
+
+    /**
+     * Запрос с переходом на резервный хост.
+     *
+     * Переключаемся только на транспортных ошибках (нет DNS, reset, таймаут) и
+     * на 5xx: логические ответы сервера (ok:false, 4xx) — это норма, их отдаём
+     * как есть. Иначе «пропала связь с кабинетом» лечилось бы только сменой
+     * сети у пользователя.
+     */
+    private suspend fun call(path: String, auth: Boolean, body: JSONObject? = null): JSONObject =
+        withContext(Dispatchers.IO) {
+            var last: Exception? = null
+            // Хост, ответивший в прошлый раз, пробуем первым: после блокировки
+            // основного домена иначе каждый запрос начинается с 15 с таймаута.
+            val order = (listOfNotNull(preferredHost) + HOSTS).distinct()
+            for (host in order) {
+                try {
+                    val b = req(urlOn(host, path), auth)
+                    val reqObj = if (body == null) {
+                        b.get().build()
+                    } else {
+                        b.post(body.toString().toRequestBody(jsonType)).build()
+                    }
+                    val resp = http.newCall(reqObj).execute()
+                    if (resp.code >= 500) {
+                        // Шлюз/апстрим прилёг — пробуем резерв, а не показываем 502.
+                        resp.close()
+                        last = java.io.IOException("HTTP ${resp.code} from $host")
+                        continue
+                    }
+                    return@withContext try {
+                        val parsed = parse(resp)
+                        if (preferredHost != host) {
+                            Diag.info("api", "кабинет: выбран вход $host")
+                        }
+                        preferredHost = host
+                        parsed
+                    } catch (e: ApiException) {
+                        // 401 = сервер не узнал наш токен (сеанс погашен/истёк/стёрт
+                        // хранилище). Без явного выхода приложение оставалось на
+                        // экранах с пустым списком узлов и «подписка не активна» —
+                        // снаружи это выглядело как «пропали серверы и подписка».
+                        if (e.code == "unauthorized" && auth) {
+                            Diag.warn("api", "401 $path — сеанс недействителен")
+                            runCatching { onUnauthorized?.invoke(path) }
+                        }
+                        throw e
+                    }
+                } catch (e: java.io.IOException) {
+                    // В журнале видно КАЖДЫЙ вход, который не ответил. Без этого
+                    // «кабинет недоступен» скрывал, дошли ли мы до billing или
+                    // оператор режет и его, а виноватым выглядел последний хост.
+                    Diag.warn("api", "$host: ${e.javaClass.simpleName}: ${e.message}")
+                    last = e
+                }
+            }
+            throw last ?: java.io.IOException("кабинет недоступен")
+        }
+
+    private suspend fun get(path: String, auth: Boolean = false): JSONObject =
+        call(path, auth)
+
+    private suspend fun post(path: String, body: JSONObject, auth: Boolean = false): JSONObject =
+        call(path, auth, body)
+
+    /* ---------------- публичные ---------------- */
+
+    suspend fun health(): Boolean = try {
+        get("/health").optBoolean("ok", false)
+    } catch (_: Exception) {
+        false
+    }
+
+    /* ---------------- авторизация ---------------- */
+
+    suspend fun register(email: String, password: String, ref: String = ""): RegisterOutcome {
+        val o = post(
+            "/register",
+            JSONObject().put("email", email).put("password", password).put("ref", ref)
+        )
+        val need = o.optBoolean("need_verify", false)
+        val session = if (!need) {
+            Session(o.optString("token", ""), o.optLong("expires_at", 0), Json.account(o.optJSONObject("account")))
+                .also { persist(it) }
+        } else null
+        val mail = o.optJSONObject("mail")
+        return RegisterOutcome(
+            account = Json.account(o.optJSONObject("account")),
+            needVerify = need,
+            codeSent = o.optBoolean("code_sent", false),
+            mailError = mail?.optString("error", null)?.ifBlank { null },
+            session = session?.takeIf { it.token.isNotBlank() }
+        )
+    }
+
+    suspend fun verify(email: String, code: String): Session {
+        val o = post("/verify", JSONObject().put("email", email).put("code", code))
+        // В ответе — token/expires_at из _session().
+        val res = Session(o.optString("token", ""), o.optLong("expires_at", 0), Json.account(o.optJSONObject("account")))
+        persist(res)
+        return res
+    }
+
+    suspend fun verifyResend(email: String): ResendInfo {
+        val o = post("/verify/resend", JSONObject().put("email", email))
+        val mail = o.optJSONObject("mail")
+        return ResendInfo(
+            codeSent = o.optBoolean("code_sent", false),
+            wait = o.optInt("wait", 0),
+            mailError = mail?.optString("error", null)?.ifBlank { null }
+        )
+    }
+
+    suspend fun verifyState(email: String): VerifyState {
+        val o = get("/verify/state?email=" + android.net.Uri.encode(email))
+        return VerifyState(
+            found = o.optBoolean("found", false),
+            verified = o.optBoolean("verified", false),
+            tg = o.optBoolean("tg", false),
+            wait = o.optInt("wait", 0)
+        )
+    }
+
+    /** Возвращает deep-link в Telegram-бота (подтверждение почты без письма) либо null. */
+    suspend fun verifyTg(email: String): String? {
+        val o = post("/verify/tg", JSONObject().put("email", email))
+        return listOf("url", "link", "deep_link", "tg_url")
+            .firstNotNullOfOrNull { k -> o.optString(k, null)?.ifBlank { null } }
+    }
+
+    /** То же, но через мессенджер MAX (если письмо не дошло и Telegram не подходит). */
+    suspend fun verifyMax(email: String): String? {
+        val o = post("/verify/max", JSONObject().put("email", email))
+        return listOf("url", "link", "deep_link").firstNotNullOfOrNull { k ->
+            o.optString(k, null)?.ifBlank { null }
+        }
+    }
+
+    /* ---------------- сброс пароля (человек ещё не вошёл) ---------------- */
+
+    /**
+     * Запросить код смены пароля письмом (POST /password/reset).
+     * Второй запрос в течение CODE_RESEND_WAIT (60 с) — не ошибка: сервер отвечает
+     * codeSent=true и mailError="cooldown", повторно письмо не уходит.
+     */
+    suspend fun passwordReset(email: String): ResetInfo {
+        val o = post("/password/reset", JSONObject().put("email", email))
+        val mail = o.optJSONObject("mail")
+        return ResetInfo(
+            codeSent = o.optBoolean("code_sent", false),
+            wait = o.optInt("wait", 0),
+            mailError = mail?.optString("error", null)?.ifBlank { null }
+        )
+    }
+
+    suspend fun passwordResetState(email: String): ResetState {
+        val o = get("/password/state?email=" + android.net.Uri.encode(email))
+        return ResetState(
+            found = o.optBoolean("found", false),
+            wait = o.optInt("wait", 0),
+            expiresAt = o.optLong("expires_at", 0)
+        )
+    }
+
+    /**
+     * Сменить пароль по коду из письма (POST /password/reset/confirm).
+     * Побочный эффект на сервере: все прежние сессии аккаунта удаляются — после
+     * смены пароля вход выполняется заново.
+     */
+    suspend fun passwordResetConfirm(email: String, code: String, password: String) {
+        post(
+            "/password/reset/confirm",
+            JSONObject().put("email", email).put("code", code).put("password", password)
+        )
+    }
+
+    suspend fun login(email: String, password: String): Session {
+        val o = post("/login", JSONObject().put("email", email).put("password", password))
+        val res = Session(o.optString("token", ""), o.optLong("expires_at", 0), Json.account(o.optJSONObject("account")))
+        persist(res)
+        return res
+    }
+
+    suspend fun logout() {
+        try {
+            post("/logout", JSONObject(), auth = true)
+        } catch (_: Exception) {
+            /* best-effort: сессию всё равно чистим локально */
+        }
+        store.clearSession()
+    }
+
+    /* ---------------- безопасность аккаунта (нужен вход) ---------------- */
+
+    /**
+     * Есть ли незавершённая смена пароля. После повторного открытия экрана
+     * возвращаемся сразу на шаг кода и держим кулдаун повтора из [PwdChangeState.wait].
+     */
+    suspend fun pwdChangeState(): PwdChangeState =
+        Json.pwdChangeState(get("/password/change", auth = true))
+
+    /** Шаг 1: текущий пароль + новый → код на e-mail аккаунта. */
+    suspend fun pwdChangeStart(currentPassword: String, password: String): PwdChangeSent =
+        Json.pwdChangeSent(
+            post(
+                "/password/change/start",
+                JSONObject().put("current_password", currentPassword).put("password", password),
+                auth = true
+            )
+        )
+
+    /** Повторно выслать код в уже открытом окне смены (пароли заново не нужны). */
+    suspend fun pwdChangeResend(): PwdChangeSent =
+        Json.pwdChangeSent(post("/password/change/resend", JSONObject(), auth = true))
+
+    /** Шаг 2: код из письма. Возвращает число закрытых чужих сеансов. */
+    suspend fun pwdChangeConfirm(code: String): Int =
+        post("/password/change/confirm", JSONObject().put("code", code), auth = true)
+            .optInt("sessions_closed", 0)
+
+    /** Передумал — код перестаёт действовать, пароль остаётся прежним. */
+    suspend fun pwdChangeCancel() {
+        post("/password/change/cancel", JSONObject(), auth = true)
+    }
+
+    /** Активные сеансы: устройство, когда начат, до какого числа живёт. */
+    suspend fun sessions(): SessionsInfo = Json.sessions(get("/sessions", auth = true))
+
+    /** «Выйти на других устройствах» — текущий сеанс остаётся. */
+    suspend fun revokeOtherSessions(): Int =
+        post("/sessions/revoke_others", JSONObject(), auth = true).optInt("revoked", 0)
+
+    /** «Выйти везде» — включая это устройство, нужен повторный вход. */
+    suspend fun revokeAllSessions(): Int =
+        post("/sessions/revoke_all", JSONObject(), auth = true).optInt("revoked", 0)
+
+    private fun persist(res: Session) {
+        if (res.token.isNotBlank()) store.accessToken = res.token
+        res.account?.email?.let { store.email = it }
+    }
+
+    /* ---------------- авторизованные ---------------- */
+
+    suspend fun config(): AppConfig = Json.config(configRaw())
+
+    /** Сырой /config: из него репозиторий берёт блок devices для локального кэша. */
+    suspend fun configRaw(): JSONObject = get("/config", auth = true)
+
+    suspend fun servers(): List<ServerInfo> = Json.servers(get("/servers", auth = true).optJSONArray("servers"))
+
+    /**
+     * Закрепить узел за аккаунтом (POST /node). Сервер возвращает свежий список
+     * нод с персональными ссылками — берём из него выбранный узел.
+     */
+    suspend fun selectNode(serverId: String): ServerDto? =
+        Maps.nodeSelection(post("/node", JSONObject().put("server", serverId), auth = true))
+
+    suspend fun devices(): DevicesInfo = Json.devices(devicesRaw())
+
+    /** Сырой ответ /devices — его кладём в локальный кэш (экран «Ключи» без сети). */
+    suspend fun devicesRaw(): JSONObject = get("/devices", auth = true)
+
+    /**
+     * Новое устройство — сразу слотом приложения: сервер выдаёт ему собственный
+     * VLESS-UUID (файла .ovpn у такого устройства нет, ключ нельзя передать).
+     */
+    suspend fun addDevice(label: String): DevicesInfo =
+        Json.devices(
+            post(
+                "/devices",
+                JSONObject().put("label", label).put("kind", "app"),
+                auth = true
+            )
+        )
+
+    suspend fun removeDevice(id: Long): DevicesInfo =
+        Json.devices(post("/devices/remove", JSONObject().put("id", id), auth = true))
+
+    /**
+     * Сделать устройство основным (POST /devices/primary).
+     * Сервер сам снимает отметку с прежнего основного — в аккаунте всегда ровно
+     * одно основное устройство. Ответ — обновлённый список слотов с флагами main.
+     */
+    suspend fun setPrimary(id: Long): DevicesInfo =
+        Json.devices(post("/devices/primary", JSONObject().put("id", id), auth = true))
+
+    suspend fun rotateDevice(id: Long): DeviceInfo? =
+        Json.device(post("/devices/rotate", JSONObject().put("id", id), auth = true).optJSONObject("device"))
+
+    /**
+     * Отметить, в каком приложении открыт .ovpn (POST /devices/use).
+     * app = "jbvpn" | "openvpn" | "" (снять метку). Ответ — обновлённый список.
+     */
+    suspend fun useDevice(id: Long, app: String): DevicesInfo =
+        Json.devices(
+            post(
+                "/devices/use",
+                JSONObject()
+                    .put("id", id)
+                    .put("app", app)
+                    // Кабинет показывает, на каком телефоне и в каком клиенте файл занят.
+                    .put("brand", android.os.Build.MANUFACTURER)
+                    .put("model", android.os.Build.MODEL)
+                    .put("os", "Android " + android.os.Build.VERSION.RELEASE),
+                auth = true
+            )
+        )
+
+    /**
+     * Занять слот устройства на сервере (POST /device/auto). Сервер запоминает
+     * телефон по отпечатку (ANDROID_ID) и выдаёт ему ключ; повторный вызов с тем
+     * же отпечатком слот не удваивает. Когда слоты тарифа кончились, приходит
+     * ApiException("devices_limit_reached") — в туннель не пускаем.
+     */
+    suspend fun autoDevice(fp: String): JSONObject {
+        val res = post(
+            "/device/auto",
+            JSONObject()
+                .put("fp", fp)
+                .put("kind", "app")
+                .put("client", "jbvpn")
+                .put("brand", android.os.Build.MANUFACTURER)
+                .put("model", android.os.Build.MODEL)
+                .put("os", "Android " + android.os.Build.VERSION.RELEASE),
+            auth = true
+        )
+        res.optString("code", "").takeIf { it.isNotBlank() }?.let { deviceCode = it }
+        return res
+    }
+
+    /* ---------------- сессии «1 ключ = 1 приложение» ---------------- */
+
+    /**
+     * Занять ключ под это приложение. В режиме логирования сервер вернёт
+     * busy=true, но ok=true; при включённой блокировке — ошибку session_busy.
+     */
+    suspend fun sessionClaim(
+        fp: String, hwid: String, app: String, node: String, proto: String
+    ): JSONObject =
+        post(
+            "/session/claim",
+            JSONObject()
+                .put("fp", fp)
+                .put("hwid", hwid)
+                .put("device_code", deviceCode)
+                .put("app", app)
+                .put("node", node)
+                .put("proto", proto),
+            auth = true
+        )
+
+    suspend fun sessionHeartbeat(
+        fp: String, hwid: String, app: String, node: String, proto: String
+    ): JSONObject =
+        post(
+            "/session/heartbeat",
+            JSONObject()
+                .put("fp", fp)
+                .put("hwid", hwid)
+                .put("device_code", deviceCode)
+                .put("app", app)
+                .put("node", node)
+                .put("proto", proto),
+            auth = true
+        )
+
+    suspend fun sessionRelease(fp: String, hwid: String, app: String): JSONObject =
+        post(
+            "/session/release",
+            JSONObject().put("fp", fp).put("hwid", hwid)
+                .put("device_code", deviceCode).put("app", app),
+            auth = true
+        )
+
+    /**
+     * Привязать .ovpn к этому устройству по коду из профиля (POST /device/claim).
+     * Код лежит в файле строкой «# Код профиля: JB-…». Если владелец передал файл
+     * другу (кабинет → «Передать»), сервер отметит использование у получателя;
+     * иначе вернёт code_busy — для «просто пересланного» файла это нормально.
+     */
+    suspend fun claimDevice(code: String, client: String = "jbvpn") {
+        post(
+            "/device/claim",
+            JSONObject()
+                .put("code", code)
+                .put("client", client)
+                .put("brand", android.os.Build.MANUFACTURER)
+                .put("model", android.os.Build.MODEL)
+                .put("os", "Android " + android.os.Build.VERSION.RELEASE),
+            auth = true
+        )
+    }
+
+    suspend fun rotateKey(): VlessKey? =
+        Json.key(post("/rotate", JSONObject(), auth = true).optJSONObject("key"))
+
+    suspend fun revokeKey(): Boolean =
+        post("/delete", JSONObject(), auth = true).optBoolean("revoked", false)
+
+    suspend fun ip(): String = get("/ip", auth = true).optString("ip", "")
+
+    /** .ovpn-профиль устройства (файл, не JSON). deviceId==0 — текущее устройство. */
+    suspend fun ovpn(deviceId: Long = 0): OvpnFile = withContext(Dispatchers.IO) {
+        val path = if (deviceId > 0) "/ovpn?device=$deviceId" else "/ovpn"
+        http.newCall(req(path, auth = true).get().build()).execute().use { r ->
+            val bytes = r.body?.bytes() ?: ByteArray(0)
+            val ctype = r.body?.contentType()?.toString().orEmpty()
+            if (!r.isSuccessful || bytes.isEmpty() || ctype.contains("json")) {
+                // Ошибку сервер отдаёт JSON-ом даже на файловом эндпоинте.
+                val code = try {
+                    Json.envelope(String(bytes, Charsets.UTF_8)).optString("error", "ovpn_error")
+                } catch (e: ApiException) {
+                    e.code
+                } catch (_: Exception) {
+                    "ovpn_unavailable"
+                }
+                throw ApiException(code)
+            }
+            OvpnFile(bytes, parseFilename(r.header("Content-Disposition")) ?: "jbvpn-profile.ovpn")
+        }
+    }
+
+    private fun parseFilename(cd: String?): String? {
+        if (cd.isNullOrBlank()) return null
+        val star = Regex("filename\\*=UTF-8''([^;]+)").find(cd)?.groupValues?.get(1)
+        val plain = Regex("filename=\"?([^\";]+)\"?").find(cd)?.groupValues?.get(1)
+        return (star ?: plain)?.trim()?.ifBlank { null }
+    }
+
+    suspend fun report(version: String, message: String) {
+        try {
+            post(
+                "/report",
+                JSONObject().put("version", version).put("os", "android").put("message", message),
+                auth = true
+            )
+        } catch (_: Exception) {
+            /* краш-репорт никогда не должен мешать */
+        }
+    }
+
+    /**
+     * Аттестация клиента (POST /app/v1/attest).
+     *
+     * Отправляем вердикт проверок целостности и HMAC-подпись от ключа, который
+     * живёт только в нативном модуле. Сервер проверяет подпись и складывает
+     * историю; без валидной подписи запрос считается «клиент изменён».
+     *
+     * Никогда не бросает: сеть и отказ сервера не должны мешать работе VPN.
+     * Возвращает true, если сервер принял подпись.
+     */
+    suspend fun attest(
+        flags: Int,
+        artifacts: Int,
+        verdict: String,
+        signature: String,
+        nonce: String,
+        ts: Long
+    ): Boolean = try {
+        val body = JSONObject()
+            .put("v", 1)
+            .put("ts", ts)
+            .put("nonce", nonce)
+            .put("flags", flags)
+            .put("artifacts", artifacts)
+            .put("verdict", verdict)
+            .put("sig", signature)
+            .put("version", BuildConfig.VERSION_NAME)
+            .put("os", "Android " + android.os.Build.VERSION.RELEASE)
+            .put("device", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL)
+        post("/attest", body, auth = true).optBoolean("ok", false)
+    } catch (e: Exception) {
+        Diag.warn("guard", "attest не отправлен: ${e.javaClass.simpleName}: ${e.message}")
+        false
+    }
+}

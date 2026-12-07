@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Передний слой — растровый PNG (@mipmap/ic_launcher_fg) с новым фирменным
+     логотипом: логотип отрисован из векторного мастера logo.svg, поэтому
+     на всех плотностях края гладкие. Monochrome оставлен векторным —
+     система использует его только как маску для themed icons. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background"/>
+    <foreground android:drawable="@mipmap/ic_launcher_fg"/>
+    <monochrome android:drawable="@drawable/ic_shield_mono"/>
+</adaptive-icon>
