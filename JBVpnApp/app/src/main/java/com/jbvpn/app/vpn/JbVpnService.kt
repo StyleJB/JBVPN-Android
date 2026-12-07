@@ -584,6 +584,9 @@ private var lastVlessWsAlt: String? = null
         lastPort = port
         lastTitle = title
         lastCountry = country
+        // Пинг принадлежит конкретному подключению: старое значение от прошлого
+        // узла/сети не должно висеть на экране, пока новый узел ещё не измерен.
+        lastNodeRttMs = 0
         // Транспорт и профиль фиксируем ДО запуска цикла: повтор из watchdog'а
         // переиспользует эти же значения, даже если исходный intent был лишь
         // частично заполнен (например, .ovpn подгрузился из SecureStore).
@@ -610,6 +613,7 @@ private var lastVlessWsAlt: String? = null
                 detail = null,
                 exitIp = null,
                 verified = false,
+                lastPingMs = 0,
                 attempts = 0,
                 killSwitchBlocked = false,
                 exitMismatch = false,
@@ -934,9 +938,11 @@ private var lastVlessWsAlt: String? = null
                 lastNodeOkAt = System.currentTimeMillis()
                 // Hysteria 2 — UDP: TCP-проба не применима, latency=0. Не показываем
                 // выдуманный «1 мс», оставляем прежнюю задержку до первого замера.
-                if (pre.latencyMs > 0) {
-                    lastNodeRttMs = pre.latencyMs.toInt().coerceIn(1, 9_999)
-                    VpnState.update { it.copy(lastPingMs = lastNodeRttMs) }
+                // Рукопожатие дольше MAX_HONEST_PING_MS — это уже не «пинг», а
+                // признак мёртвого/перегруженного канала: такое число не показываем.
+                pre.latencyMs.toInt().takeIf { it in 1..MAX_HONEST_PING_MS }?.let { rtt ->
+                    lastNodeRttMs = rtt
+                    VpnState.update { it.copy(lastPingMs = rtt) }
                 }
                 lastProbeFailedDetail = null
             } else {
@@ -2211,14 +2217,13 @@ private var lastVlessWsAlt: String? = null
                 // Трафик тихий — проверяем короткой пробой ЧЕРЕЗ ядро (SOCKS),
                 // поэтому раздельный туннель результата не искажает.
                 val pOk: Boolean
-                val pMs: Long
                 val pDetail: String
                 if (coreExpected) {
                     val q = XrayTunnel.quickProbe()
-                    pOk = q.ok; pMs = q.latencyMs; pDetail = q.detail
+                    pOk = q.ok; pDetail = q.detail
                 } else {
                     val q = TunnelProbe.throughTunnel()
-                    pOk = q.ok; pMs = q.latencyMs; pDetail = q.detail
+                    pOk = q.ok; pDetail = q.detail
                 }
                 if (pOk) {
                     // Ядро живо — но это ещё не значит, что живо ВСЁ. Если
@@ -2288,8 +2293,10 @@ private var lastVlessWsAlt: String? = null
                             verified = true,
                             probeFails = 0,
                             lastProbeAt = now,
-                            lastPingMs = lastNodeRttMs.takeIf { it > 0 }
-                                ?: pMs.toInt().coerceIn(1, 9_999)
+                            // Время контрольного HTTPS-запроса вместе с TLS — не
+                            // пинг. Если TCP-RTT не измерен, сохраняем последнее
+                            // честное значение (0 — «ещё не мерили»).
+                            lastPingMs = lastNodeRttMs.takeIf { it > 0 } ?: it.lastPingMs
                         )
                     }
                     delay(WATCHDOG_MS)
@@ -3043,8 +3050,7 @@ private var lastVlessWsAlt: String? = null
                             verified = true,
                             probeFails = 0,
                             lastProbeAt = System.currentTimeMillis(),
-                            lastPingMs = lastNodeRttMs.takeIf { it > 0 }
-                                ?: alive.latencyMs.toInt().coerceIn(1, 9_999)
+                            lastPingMs = lastNodeRttMs.takeIf { it > 0 } ?: it.lastPingMs
                         )
                     }
                     // Одна удачная проба сразу после перехода на соту ещё не
@@ -3327,8 +3333,7 @@ private var lastVlessWsAlt: String? = null
                     killSwitchBlocked = false,
                     coreVersion = core,
                     detail = "$core · ${link.host}:${link.port}",
-                    lastPingMs = lastNodeRttMs.takeIf { it > 0 }
-                        ?: probe.latencyMs.toInt().coerceIn(1, 9_999),
+                    lastPingMs = lastNodeRttMs.takeIf { it > 0 } ?: it.lastPingMs,
                     lastProbeAt = System.currentTimeMillis(),
                     probeFails = 0
                 )
@@ -3583,6 +3588,12 @@ private var lastVlessWsAlt: String? = null
          * на батарею это почти не влияет.
          */
         private const val WATCHDOG_MS = 20_000L
+        /**
+         * Верхняя граница честного TCP-пинга. Всё, что дольше, — не задержка
+         * канала, а таймаут/перегрузка; в UI такое число не показываем вовсе,
+         * иначе пользователь видел «9999 мс» на рабочем подключении.
+         */
+        private const val MAX_HONEST_PING_MS = 3_000
 
         /** Повторная проверка канала после Wi-Fi → сотовая (см. scheduleCellularConfirm). */
         private const val CELLULAR_CONFIRM_DELAY_MS = 20_000L
