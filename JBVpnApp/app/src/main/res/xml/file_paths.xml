@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Каталоги, из которых FileProvider отдаёт файлы внешним приложениям (.ovpn). -->
+<paths>
+    <cache-path name="ovpn" path="ovpn/"/>
+    <cache-path name="diag" path="diag/"/>
+</paths>

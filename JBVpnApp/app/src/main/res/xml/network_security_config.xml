@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Всё наружу — только по HTTPS/TLS -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system"/>
+        </trust-anchors>
+    </base-config>
+
+    <!--
+        Ядро Xray слушает локальные порты: SOCKS 10808 (контрольная проба трафика)
+        и metrics 49227 (http://127.0.0.1:49227/debug/vars — статистика).
+        С Android 9+ по умолчанию cleartext запрещён даже на loopback, поэтому
+        запросы к 127.0.0.1 падали с "CLEARTEXT communication to 127.0.0.1 not
+        permitted by network security policy" и статистика не собиралась.
+        Исключение касается ТОЛЬКО локального интерфейса, наружу трафик по-прежнему
+        идёт исключительно по HTTPS (base-config выше).
+    -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+
+    <!-- Пиннинг сертификата задаётся в ApiClient (BuildConfig.SSL_PINNING).
+         Здесь оставлены только системные якоря: совместимость с Android 8,
+         где <pin-set> в декларативном виде не поддерживается. -->
+</network-security-config>
