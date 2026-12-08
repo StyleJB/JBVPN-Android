@@ -6,10 +6,10 @@ JB VPN для Android: Kotlin + Jetpack Compose, VpnService, встроенно�
 
 ## Актуальная версия
 
-**1.6.59 (116)** — arm64, 08.12.2026
+**1.6.60 (117)** — arm64, 08.12.2026
 
-- APK: `JBVpn-1.6.59-arm64.apk` (18,1 МБ)
-- SHA-256: `d024ee08535122956d6845a9bcd3c0afea9390380f85994dfcf6a54d134490ff`
+- APK: `JBVpn-1.6.60-arm64.apk` (18,1 МБ)
+- SHA-256: `5d2cca2e2898e32b0bab4622763e112faa9bd68cdbad668233da82f89d39b686`
 - Для 32-битных устройств: `JBVpn-1.6.28.apk` на [странице загрузки](https://jbvpn.ru/download.html)
 
 Скачать: [последний релиз](https://github.com/StyleJB/JBVPN-Android/releases/latest) или [jbvpn.ru/download.html](https://jbvpn.ru/download.html).
@@ -19,8 +19,8 @@ JB VPN для Android: Kotlin + Jetpack Compose, VpnService, встроенно�
 
 - `JBVpnApp/` — исходники Android-приложения
 - `JBVpnApp/app/src/main/java/com/jbvpn/app/vpn/` — VpnService, Xray, OpenVPN, L2TP
-- `JBVpnApp/app/build.gradle.kts` — versionCode 116, versionName 1.6.59
-- `release-1.6.59.md` — описание текущего релиза
+- `JBVpnApp/app/build.gradle.kts` — versionCode 117, versionName 1.6.60
+- `release-1.6.60.md` — описание текущего релиза
 - `docs/BRAND-ANIMATION.md` — официальный стиль щита и анимации
 
 ## Сборка
