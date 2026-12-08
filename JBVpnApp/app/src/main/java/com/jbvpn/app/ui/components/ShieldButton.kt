@@ -19,7 +19,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathMeasure
@@ -113,6 +115,44 @@ fun ShieldConnectButton(
                 )
 
                 withTransform({ scale(k, k, pivot = Offset.Zero) }) {
+                    // 0) Официальная подложка: чёрный скруглённый квадрат,
+                    // как на иконке приложения. Щит внутри неё не «плавает»
+                    // на фоне экрана, а выглядит единым знаком бренда.
+                    val plateInset = 18f
+                    val plateSize = 1024f - plateInset * 2f
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(Color(0xFF0B0820), Color(0xFF03020A)),
+                            startY = 0f,
+                            endY = 1024f
+                        ),
+                        topLeft = Offset(plateInset, plateInset),
+                        size = Size(plateSize, plateSize),
+                        cornerRadius = CornerRadius(220f, 220f)
+                    )
+                    drawRoundRect(
+                        color = Color.White.copy(alpha = 0.07f),
+                        topLeft = Offset(plateInset, plateInset),
+                        size = Size(plateSize, plateSize),
+                        cornerRadius = CornerRadius(220f, 220f),
+                        style = Stroke(width = 2f)
+                    )
+                    val ringBase = when {
+                        connected -> 0.95f
+                        connecting -> 0.75f
+                        else -> 0.38f
+                    }
+                    drawRoundRect(
+                        brush = rim,
+                        topLeft = Offset(8f, 8f),
+                        size = Size(1008f, 1008f),
+                        cornerRadius = CornerRadius(232f, 232f),
+                        style = Stroke(width = 4f),
+                        alpha = ringBase * (0.75f + 0.25f * pulse) * (if (enabled || connecting) 1f else 0.45f)
+                    )
+
+                    // Щит внутри подложки: оставляем поля, как на официальном знаке.
+                    withTransform({ scale(0.84f, 0.84f, pivot = Offset(512f, 512f)) }) {
                     // 1) Неоновое свечение вокруг щита.
                     val glow = (when {
                         connected -> 0.62f
@@ -146,9 +186,9 @@ fun ShieldConnectButton(
                         path = shield,
                         brush = Brush.verticalGradient(
                             colors = listOf(
-                                Color(0xFF221A8F),
-                                Color(0xFF171063),
-                                Color(0xFF0D0838)
+                                Color(0xFF121A46),
+                                Color(0xFF0A1030),
+                                Color(0xFF040818)
                             ),
                             startY = 56f,
                             endY = 988f
@@ -262,6 +302,7 @@ fun ShieldConnectButton(
                             center = pos
                         )
                     }
+                    } // закрываем масштаб щита внутри подложки
                 }
             }
 
