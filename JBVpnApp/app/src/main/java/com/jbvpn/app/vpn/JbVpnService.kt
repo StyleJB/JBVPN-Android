@@ -2748,7 +2748,10 @@ private var lastVlessWsAlt: String? = null
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return
                 if (WATCHED_TRANSPORTS.none { caps.hasTransport(it) }) return
-                applyUnderlyingNetworks()
+                // Не сбрасываем DNS и выбранный API-хост на КАЖДОМ обновлении
+                // capabilities: Android шлёт их регулярно (в журнале это давало
+                // «кабинет: выбран вход ...» каждые 15 секунд). Сброс нужен только
+                // при реальной смене набора транспортов.
                 // Решаем не по сети-источнику колбэка, а по текущему предпочтению
                 // системы: Wi-Fi, если он живой, иначе сотовая.
                 //
@@ -2761,8 +2764,13 @@ private var lastVlessWsAlt: String? = null
                 if (transports.isEmpty()) return
                 val previous = lastTransports
                 lastTransports = transports
-                // Первое измерение — это точка отсчёта, а не смена сети.
-                if (previous == null || previous == transports) return
+                val changed = previous != null && previous != transports
+                // Привязку ядра к живой сети обновляем на каждом колбэке (Android
+                // может сменить Wi-Fi на другой Wi-Fi с тем же транспортом), но
+                // DNS и выбранный API-хост сбрасываем только при реальной смене.
+                applyUnderlyingNetworks(resetCaches = previous == null || changed)
+                if (previous == null) return
+                if (!changed) return
                 Diag.warn(
                     "vpn",
                     "сеть сменилась: ${transportsLabel(previous)} → ${transportsLabel(transports)}"
@@ -2850,17 +2858,19 @@ private var lastVlessWsAlt: String? = null
      * оставался «Подключено». `null` = «следуй за системой», то есть за той
      * сетью, которую Android только что выбрал.
      */
-    private fun applyUnderlyingNetworks() {
-        // Смена сети = другие DNS-серверы и, часто, другой ответ на наши домены.
-        // Кэш резолвера живёт 10 минут, поэтому без сброса приложение ещё долго
-        // стучалось бы по адресам, которые новая сеть не пускает.
-        ResilientDns.clear()
-        // «Лучший» хост кабинета тоже привязан к прежней сети: на соте адрес,
-        // отвечавший по Wi-Fi, может быть заблокирован. Начинаем перебор заново,
-        // чтобы первым шёл billing на отдельном IP.
-        AppApi.resetPreferredHost()
-        XrayTunnel.resetProbeClients()
-        TunnelProbe.resetClients()
+    private fun applyUnderlyingNetworks(resetCaches: Boolean = true) {
+        if (resetCaches) {
+            // Смена сети = другие DNS-серверы и, часто, другой ответ на наши домены.
+            // Кэш резолвера живёт 10 минут, поэтому без сброса приложение ещё долго
+            // стучалось бы по адресам, которые новая сеть не пускает.
+            ResilientDns.clear()
+            // «Лучший» хост кабинета тоже привязан к прежней сети: на соте адрес,
+            // отвечавший по Wi-Fi, может быть заблокирован. Начинаем перебор заново,
+            // чтобы первым шёл billing на отдельном IP.
+            AppApi.resetPreferredHost()
+            XrayTunnel.resetProbeClients()
+            TunnelProbe.resetClients()
+        }
         // Если туннель пристёгнут к конкретной сети (см. [chooseUplink]), держим
         // его на НЕЙ: setUnderlyingNetworks(null) отдал бы сокеты ядра назад в
         // «предпочтение ОС», а именно на этом Wi-Fi узел не открывался.
