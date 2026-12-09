@@ -108,6 +108,11 @@ class AppApi(private val store: SecureStore) {
             "https://billing.jbvpn.ru:2053",
             "https://billing.jbvpn.ru",
             BuildConfig.API_BASE_URL.trimEnd('/'),
+            // Независимые входы на отдельных IP: .online (185.225.34.141)
+            // и art.jbvpn.ru (62.217.177.27). Если s1/домен .art недоступен,
+            // приложение продолжит работать через них.
+            "https://jbvpn.online",
+            "https://art.jbvpn.ru",
             "https://jbvpn.ru",
             "https://lk.jbvpn.art"
         ).distinct()
@@ -229,6 +234,11 @@ class AppApi(private val store: SecureStore) {
         .add("jbvpn.art", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
         .add("jbvpn.art", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=")
         .add("jbvpn.art", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=")
+        // jbvpn.online (185.225.34.141) — отдельный IP/провайдер, YE1.
+        .add("jbvpn.online", "sha256/wVuNALBSP5D906dUS1/YBTDUiKE2fXCVZsL2uZomE4s=")
+        .add("jbvpn.online", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
+        .add("jbvpn.online", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=")
+        .add("jbvpn.online", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=")
         // lk.jbvpn.art — отдельный лист, та же цепочка.
         .add("lk.jbvpn.art", "sha256/VgWdh6gda8ZhKttlVq0jFLcG7ww5MttJPktjIPAVqnY=")
         .add("lk.jbvpn.art", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
@@ -241,6 +251,11 @@ class AppApi(private val store: SecureStore) {
         .add("jbvpn.ru", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
         .add("jbvpn.ru", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=")
         .add("jbvpn.ru", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=")
+        // art.jbvpn.ru (62.217.177.27) — временный третий вход, YE2.
+        .add("art.jbvpn.ru", "sha256/hsqRFVYB9CD7yrVL7EKYX4Np+RZd+USv+qZAnRneUqY=")
+        .add("art.jbvpn.ru", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
+        .add("art.jbvpn.ru", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=")
+        .add("art.jbvpn.ru", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=")
         // billing.jbvpn.ru (прямой вход на биллинг с 1.6.50): отдельный IP и
         // отдельный лист. Считано с живого сервера 05.12.2026; промежуточный и
         // корневые — та же цепочка Let's Encrypt, что и у остальных входов.

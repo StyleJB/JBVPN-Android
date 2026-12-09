@@ -34,7 +34,7 @@ data class UpdateInfo(
 object UpdateCheck {
 
     /** Куда ведём за новой версией, если сервер не прислал свою ссылку. */
-    const val DOWNLOAD_PAGE = "https://jbvpn.ru/download.html"
+    const val DOWNLOAD_PAGE = "https://jbvpn.online/download.html"
 
     /**
      * Манифест версии. Первым — billing на отдельном IP: на мобильной сети
@@ -44,12 +44,16 @@ object UpdateCheck {
     private val JSON_URLS = listOf(
         "https://billing.jbvpn.ru/app/version.json",
         "https://billing.jbvpn.ru:2053/app/version.json",
-        BuildConfig.API_BASE_URL.trimEnd('/') + "/app/version.json"
+        BuildConfig.API_BASE_URL.trimEnd('/') + "/app/version.json",
+        "https://jbvpn.online/app/version.json",
+        "https://art.jbvpn.ru/app/version.json"
     ).distinct()
 
     private val PAGE_URLS = listOf(
         "https://jbvpn.ru/download.html",
-        "https://jbvpn.art/download.html"
+        "https://jbvpn.art/download.html",
+        "https://jbvpn.online/download.html",
+        "https://art.jbvpn.ru/download.html"
     )
 
     private const val PREFS = "jb_update"
@@ -160,7 +164,8 @@ object UpdateCheck {
             val version = fromLink?.groupValues?.get(1)
                 ?: verRe.find(html)?.groupValues?.get(1)
                 ?: continue
-            val url = fromLink?.value?.let { "https://jbvpn.ru$it" } ?: page
+            val origin = Regex("^https?://[^/]+").find(page)?.value ?: "https://jbvpn.art"
+            val url = fromLink?.value?.let { origin + it } ?: page
             return UpdateInfo(version, url, null)
         }
         return null
