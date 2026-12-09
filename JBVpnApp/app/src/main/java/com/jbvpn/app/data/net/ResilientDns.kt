@@ -68,6 +68,10 @@ object ResilientDns : Dns {
     private val KNOWN: Map<String, List<String>> = mapOf(
         "jbvpn.art" to listOf("179.254.95.117"),
         "www.jbvpn.art" to listOf("179.254.95.117"),
+        // Независимые входы на отдельных IP.
+        "jbvpn.online" to listOf("185.225.34.141"),
+        "www.jbvpn.online" to listOf("185.225.34.141"),
+        "art.jbvpn.ru" to listOf("62.217.177.27"),
         "jbvpn.ru" to listOf("191.223.137.131", "179.254.95.117"),
         "www.jbvpn.ru" to listOf("191.223.137.131", "179.254.95.117"),
         "lk.jbvpn.ru" to listOf("191.223.137.131", "179.254.95.117"),
