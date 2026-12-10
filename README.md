@@ -6,10 +6,11 @@ JB VPN для Android: Kotlin + Jetpack Compose, VpnService, встроенно�
 
 ## Актуальная версия
 
-**1.6.61 (118)** — arm64, 09.12.2026
+**1.6.62 (119)** — arm64, 10.12.2026
 
-- APK: `JBVpn-1.6.61-arm64.apk` (18,1 МБ)
-- SHA-256: `d2807e85681835ca7b5aef0375a85a5df22e93f22a8815a42ad26e7cdce0122c`
+- APK: `JBVpn-1.6.62-arm64.apk` (18,1 МБ)
+- SHA-256: `92568e5836572fc7ce20d16350c0347e9bdc3665a08294c720e84413db34415a`
+- Guard: обновлены эталонные SHA-256 `classes.dex` и сертификата — предупреждение «нативная проверка артефактов устарела» больше не появляется.
 - Для 32-битных устройств: `JBVpn-1.6.28.apk` на [странице загрузки](https://jbvpn.online/download.html)
 
 Скачать: [последний релиз](https://github.com/StyleJB/JBVPN-Android/releases/latest) или [jbvpn.online/download.html](https://jbvpn.online/download.html).
@@ -19,8 +20,8 @@ JB VPN для Android: Kotlin + Jetpack Compose, VpnService, встроенно�
 
 - `JBVpnApp/` — исходники Android-приложения
 - `JBVpnApp/app/src/main/java/com/jbvpn/app/vpn/` — VpnService, Xray, OpenVPN, L2TP
-- `JBVpnApp/app/build.gradle.kts` — versionCode 118, versionName 1.6.61
-- `release-1.6.61.md` — описание текущего релиза
+- `JBVpnApp/app/build.gradle.kts` — versionCode 119, versionName 1.6.62
+- `release-1.6.62.md` — описание текущего релиза
 - `docs/BRAND-ANIMATION.md` — официальный стиль щита и анимации
 
 ## Сборка
