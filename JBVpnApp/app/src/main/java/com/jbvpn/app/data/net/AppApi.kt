@@ -715,22 +715,36 @@ class AppApi(private val store: SecureStore) {
     /** .ovpn-профиль устройства (файл, не JSON). deviceId==0 — текущее устройство. */
     suspend fun ovpn(deviceId: Long = 0): OvpnFile = withContext(Dispatchers.IO) {
         val path = if (deviceId > 0) "/ovpn?device=$deviceId" else "/ovpn"
-        http.newCall(req(path, auth = true).get().build()).execute().use { r ->
-            val bytes = r.body?.bytes() ?: ByteArray(0)
-            val ctype = r.body?.contentType()?.toString().orEmpty()
-            if (!r.isSuccessful || bytes.isEmpty() || ctype.contains("json")) {
-                // Ошибку сервер отдаёт JSON-ом даже на файловом эндпоинте.
-                val code = try {
-                    Json.envelope(String(bytes, Charsets.UTF_8)).optString("error", "ovpn_error")
-                } catch (e: ApiException) {
-                    e.code
-                } catch (_: Exception) {
-                    "ovpn_unavailable"
+        var last: java.io.IOException? = null
+        for (host in (listOfNotNull(preferredHost) + HOSTS).distinct()) {
+            try {
+                http.newCall(req(urlOn(host, path), auth = true).get().build()).execute().use { r ->
+                    val bytes = r.body?.bytes() ?: ByteArray(0)
+                    val ctype = r.body?.contentType()?.toString().orEmpty()
+                    if (r.code >= 500) throw java.io.IOException("HTTP ${r.code} from $host")
+                    if (!r.isSuccessful || bytes.isEmpty() || ctype.contains("json")) {
+                        // Ошибку сервер отдаёт JSON-ом даже на файловом эндпоинте.
+                        val code = try {
+                            Json.envelope(String(bytes, Charsets.UTF_8)).optString("error", "ovpn_error")
+                        } catch (e: ApiException) {
+                            e.code
+                        } catch (_: Exception) {
+                            "ovpn_unavailable"
+                        }
+                        throw ApiException(code)
+                    }
+                    preferredHost = host
+                    return@withContext OvpnFile(
+                        bytes,
+                        parseFilename(r.header("Content-Disposition")) ?: "jbvpn-profile.ovpn"
+                    )
                 }
-                throw ApiException(code)
+            } catch (e: java.io.IOException) {
+                Diag.warn("api", "$host: ${e.javaClass.simpleName}: ${e.message}")
+                last = e
             }
-            OvpnFile(bytes, parseFilename(r.header("Content-Disposition")) ?: "jbvpn-profile.ovpn")
         }
+        throw last ?: java.io.IOException("кабинет недоступен")
     }
 
     private fun parseFilename(cd: String?): String? {

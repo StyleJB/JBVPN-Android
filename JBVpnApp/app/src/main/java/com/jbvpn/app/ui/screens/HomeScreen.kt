@@ -415,7 +415,11 @@ fun HomeScreen(
                     Text(
                         text = buildString {
                             if (settings.autoServer) append("Автовыбор · ")
-                            append(if (settings.splitTunnelEnabled) "Split tunneling ВКЛ" else "Весь трафик через VPN")
+                            append(when {
+                                settings.splitTunnelEnabled -> "Split tunneling ВКЛ"
+                                settings.openRuApps -> "Весь трафик через VPN, кроме RU-сервисов"
+                                else -> "Весь трафик через VPN"
+                            })
                         },
                         color = JBTextSecondary,
                         fontSize = 12.sp
