@@ -2599,6 +2599,9 @@ private var lastVlessWsAlt: String? = null
             HealScheduler.cancel(this)
         }
         val kill = settings?.killSwitch == true
+        // Блокировка существует только при живом TUN. Если подключение не дошло
+        // до создания интерфейса, честно показываем FAILED без «трафик заблокирован».
+        val blocking = kill && tun != null
         val probeHint = lastProbeFailedDetail
             ?.let { "\nПроба узла напрямую: $it" }
             .orEmpty()
@@ -2607,11 +2610,15 @@ private var lastVlessWsAlt: String? = null
                 status = ConnStatus.FAILED,
                 error = message + probeHint,
                 verified = false,
-                killSwitchBlocked = kill
+                killSwitchBlocked = blocking
             )
         }
         if (kill) {
-            Diag.warn("vpn", "Kill Switch активен: трафик заблокирован до восстановления")
+            if (blocking) {
+                Diag.warn("vpn", "Kill Switch активен: трафик заблокирован до восстановления")
+            } else {
+                Diag.warn("vpn", "Kill Switch включён, но TUN не поднят — блокировки нет, повторяю подключение")
+            }
             updateNotification()
             // Цикл повторов уже работает — не плодим дубли (иначе повторы наложатся).
             if (retry && retryJob?.isActive != true) scheduleKillSwitchRetry()
