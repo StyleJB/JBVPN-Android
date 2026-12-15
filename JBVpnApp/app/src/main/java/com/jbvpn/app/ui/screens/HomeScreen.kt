@@ -374,7 +374,7 @@ fun HomeScreen(
                     Text(
                         when {
                             state.lastPingMs > 0 ->
-                                "Пинг ${state.lastPingMs} мс · скорость и потери по запросу"
+                                "Пинг ${state.lastPingMs} мс · скорость и потери"
                             state.isOn -> "Проверить пинг, скорость и потери через VPN"
                             else -> "Пинг и скорость — до подключения покажет прямое соединение"
                         },
