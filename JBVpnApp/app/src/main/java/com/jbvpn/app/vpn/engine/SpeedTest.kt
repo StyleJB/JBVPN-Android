@@ -7,6 +7,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -79,6 +81,52 @@ object SpeedTest {
             .callTimeout(40, TimeUnit.SECONDS)
             .retryOnConnectionFailure(false)
             .build()
+    }
+
+    /**
+     * Точки для честного TCP-пинга: IP-литералы, чтобы в замер не попадали DNS,
+     * TLS и HTTP. Один connect() = один RTT через текущий туннель (или напрямую,
+     * если VPN выключен). Название в UI остаётся «Пинг».
+     */
+    private data class PingTarget(val label: String, val host: String, val port: Int)
+
+    private val PING_TARGETS = listOf(
+        PingTarget("Cloudflare", "1.1.1.1", 443),
+        PingTarget("Google", "8.8.8.8", 443)
+    )
+
+    @Volatile
+    private var pingTargetIndex = 0
+
+    private fun tcpPingOnce(target: PingTarget, timeoutMs: Int = 4_000): Int {
+        val sock = Socket()
+        try {
+            val t0 = System.nanoTime()
+            sock.connect(InetSocketAddress(target.host, target.port), timeoutMs)
+            return ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+        } finally {
+            runCatching { sock.close() }
+        }
+    }
+
+    /** Найти доступную точку TCP-пинга (первый успешный connect — прогрев). */
+    private fun resolvePingTarget(): PingTarget? {
+        val start = pingTargetIndex
+        for (i in PING_TARGETS.indices) {
+            val k = (start + i) % PING_TARGETS.size
+            val t = PING_TARGETS[k]
+            try {
+                tcpPingOnce(t)
+                if (k != pingTargetIndex) {
+                    pingTargetIndex = k
+                    Log.i("JBVpn", "ping: точка замера переключена на ${t.label}")
+                }
+                return t
+            } catch (th: Throwable) {
+                Log.w("JBVpn", "ping ${t.label}: ${th.javaClass.simpleName}: ${th.message}")
+            }
+        }
+        return null
     }
 
     /** Статистика пинга: min/avg/max/jitter в мс, потери в процентах. */
@@ -154,51 +202,42 @@ object SpeedTest {
     }
 
     /**
-     * Пинг: [count] запросов подряд по 1–5 байт. Первый запрос — «прогрев» (TLS,
-     * DNS, подъём маршрута), в статистику он не идёт: иначе один медленный
-     * старт портит картину и пользователь видит «500 мс» на хорошем узле.
+     * Пинг: [count] замеров TCP-рукопожатия (connect) через текущий туннель.
+     * Метрика — чистая сетевая задержка (1 RTT), без TLS/HTTP; в UI и журнале
+     * по-прежнему называется «Пинг». Первый connect — прогрев точки и в
+     * статистику не идёт.
      */
-    suspend fun ping(count: Int = 7, onProgress: (Int) -> Unit = {}): PingStats = withContext(Dispatchers.IO) {
-        val target = resolveTarget()
+    suspend fun ping(count: Int = 6, onProgress: (Int) -> Unit = {}): PingStats = withContext(Dispatchers.IO) {
+        onProgress(0)
+        val target = resolvePingTarget()
             ?: return@withContext PingStats(0, 0, 0, 0, 100, count, 0)
         val samples = mutableListOf<Int>()
         var sent = 0
-        repeat(count + 1) { i ->
-            onProgress(i)
+        for (i in 0 until count) {
+            onProgress(i + 1)
             sent++
             val ms = try {
-                val req = Request.Builder()
-                    .url("${target.ping}${if (target.ping.contains('?')) "&" else "?"}n=$i&t=${System.nanoTime()}")
-                    .header("Cache-Control", "no-cache")
-                    .build()
-                val t0 = System.nanoTime()
-                client.newCall(req).execute().use { resp ->
-                    resp.body?.bytes()
-                    if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
-                }
-                ((System.nanoTime() - t0) / 1_000_000L).toInt()
+                tcpPingOnce(target)
             } catch (t: Throwable) {
                 -1
             }
-            if (i > 0) {
-                if (ms >= 0) samples += ms
-            }
+            if (ms >= 0) samples += ms
             // Небольшая пауза между пробами: так видно джиттер, а не поток подряд.
             kotlinx.coroutines.delay(180)
         }
         val n = samples.size
-        if (n == 0) return@withContext PingStats(0, 0, 0, 0, 100, sent - 1, 0)
+        if (n == 0) return@withContext PingStats(0, 0, 0, 0, 100, sent, 0)
         val avg = samples.average().roundToInt()
         val jitter = if (n < 2) 0 else
             samples.zipWithNext { a, b -> abs(a - b) }.average().roundToInt()
-        val loss = ((sent - 1 - n) * 100.0 / (sent - 1).coerceAtLeast(1)).roundToInt()
+        val loss = ((sent - n) * 100.0 / sent.coerceAtLeast(1)).roundToInt()
         PingStats(
             min = samples.min(),
             avg = avg,
             max = samples.max(),
             jitter = jitter,
             lossPct = loss,
-            sent = sent - 1,
+            sent = sent,
             received = n
         )
     }

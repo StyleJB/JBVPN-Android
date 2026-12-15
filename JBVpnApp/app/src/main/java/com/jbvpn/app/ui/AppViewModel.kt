@@ -1134,7 +1134,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         refresh()
     }
 
-    /** Реальный замер задержки TCP-подключением (мс), -1 — недоступен. */
+    /** Реальный замер задержки TCP-подключением мимо VPN (мс), -1 — недоступен. */
     private fun pingAll() {
         viewModelScope.launch {
             val list = _servers.value
@@ -1245,9 +1245,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun ping(host: String, port: Int): Int = try {
-        val t0 = System.nanoTime()
-        Socket().use { it.connect(InetSocketAddress(host, port), 1500) }
-        ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+        val sock = Socket()
+        try {
+            // При поднятом VPN привязываем сокет к физической сети, иначе
+            // TCP-connect к узлу уйдёт в собственный TUN и покажет завышенный пинг.
+            val net = SystemVpn.physical(getApplication())
+            if (net != null) runCatching { net.bindSocket(sock) }
+            val t0 = System.nanoTime()
+            sock.connect(InetSocketAddress(host, port), 1500)
+            ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+        } finally {
+            runCatching { sock.close() }
+        }
     } catch (_: Exception) {
         -1
     }

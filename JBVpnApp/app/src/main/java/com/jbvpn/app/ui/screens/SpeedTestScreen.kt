@@ -166,8 +166,8 @@ fun SpeedTestScreen(vm: AppViewModel, onBack: () -> Unit) {
                 Spacer(Modifier.height(12.dp))
             } else {
                 Text(
-                    "Сколько идёт запрос до сервера и стабилен ли канал. " +
-                        "7 коротких запросов, трафик почти нулевой.",
+                    "Задержка TCP-подключения через туннель (чистый RTT без TLS/HTTP). " +
+                        "7 коротких проверок, трафик почти нулевой.",
                     color = JBTextSecondary,
                     fontSize = 12.sp
                 )
