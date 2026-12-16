@@ -1183,7 +1183,10 @@ object XrayTunnel {
         /** Прошло TLS-рукопожатие с SNI узла поверх открытого TCP. */
         val tlsOk: Boolean,
         val detail: String,
+        /** Полное время пробы: TCP + TLS (для диагностики/таймаутов, НЕ для «Пинга»). */
         val latencyMs: Long,
+        /** Чистый RTT TCP-рукопожатия (connect), мс — это и есть «Пинг» узла. */
+        val tcpMs: Long = 0L,
     )
 
     /**
@@ -1312,14 +1315,15 @@ object XrayTunnel {
             NodeProbe(
                 true, true,
                 "TCP $tcpMs мс" + (localIp?.let { " с $it" } ?: "") + ", TLS с SNI $sni — ок",
-                ms
+                ms,
+                tcpMs = tcpMs
             )
         } catch (t: Throwable) {
             val ms = System.currentTimeMillis() - started
             val d = "${t.javaClass.simpleName}: ${t.message ?: "нет данных"}"
             Log.w("JBVpn", "node probe: TLS ${link.host}:${link.port} sni=$sni — $d")
             runCatching { tcp.close() }
-            NodeProbe(true, false, "TCP $tcpMs мс, TLS с SNI $sni — $d", ms)
+            NodeProbe(true, false, "TCP $tcpMs мс, TLS с SNI $sni — $d", ms, tcpMs = tcpMs)
         }
     }
 

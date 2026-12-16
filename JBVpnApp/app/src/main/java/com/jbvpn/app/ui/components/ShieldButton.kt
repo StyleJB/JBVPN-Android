@@ -17,42 +17,69 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.PathParser
-import androidx.compose.runtime.remember
-import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jbvpn.app.ui.theme.JBBlue
 import com.jbvpn.app.ui.theme.JBCyan
+import com.jbvpn.app.ui.theme.JBPink
 import com.jbvpn.app.ui.theme.JBTextSecondary
 import com.jbvpn.app.ui.theme.JBViolet
+import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
- * Главная кнопка приложения — неоновый щит с монограммой JB.
- *
- * Щит и монограмма JB — вектор (Path), те же пути, что в иконке приложения
- * (res/drawable/ic_shield_foreground.xml, ShieldArt). Растровых картинок нет,
- * поэтому на любой плотности экрана нет пикселизации и «мыла».
- * Поверх — фирменное неоновое свечение, контур cyan → синий → фиолетовый
- * и «бегущие пиксели» по периметру (метафора работающего туннеля).
- *
- * OFF: щит приглушён, свечение спокойное; ON: щит горит в полную силу + больше бегущих пикселей.
+ * Параметры энергетической орбиты вокруг Земли и щита.
+ * rx/ry — полуоси эллипса в координатах 1024×1024, tilt — наклон траектории,
+ * dir — направление движения искры (+1 / -1), speed — скорость обхода.
+ */
+private data class OrbitSpec(
+    val rx: Float,
+    val ry: Float,
+    val tilt: Float,
+    val color: Color,
+    val glow: Color,
+    val speed: Float,
+    val phase: Float,
+    val dir: Float,
+    val width: Float,
+    /** Сколько полных оборотов вокруг шара делает сама орбита за цикл (может быть <0 — в обратную сторону). */
+    val drift: Float
+)
+
+private val SHIELD_ORBITS = listOf(
+    OrbitSpec(452f, 166f, -22f, JBCyan, Color.White, 0.86f, 0.06f, 1f, 3.2f, 1f),
+    OrbitSpec(444f, 150f, 31f, Color(0xFFE9F6FF), JBCyan, 0.68f, 0.56f, -1f, 2.9f, -1f),
+    OrbitSpec(460f, 132f, -52f, Color(0xFFFF8A5C), JBPink, 0.78f, 0.80f, 1f, 3.0f, 2f),
+    OrbitSpec(430f, 176f, 57f, JBViolet, JBCyan, 0.60f, 0.34f, -1f, 2.5f, -2f),
+    OrbitSpec(468f, 142f, 8f, Color(0xFF7FE7FF), JBBlue, 0.94f, 0.92f, 1f, 2.1f, 1f)
+)
+
+/**
+ * Главная кнопка приложения — неоновый щит JB (как в предыдущей версии) перед
+ * каркасным земным шаром: тёмный океан, параллели и вращающиеся меридианы,
+ * световая волна-сканер и неоновая обводка. Вокруг Земли и щита по разным
+ * наклонным траекториям летят энергетические искры с вспышками: часть орбит
+ * проходит за шаром, часть — перед ним. Яркость и скорость зависят от VPN.
  */
 @Composable
 fun ShieldConnectButton(
@@ -60,16 +87,14 @@ fun ShieldConnectButton(
     busy: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    shieldSize: Dp = 230.dp,
+    shieldSize: Dp = 280.dp,
     /**
      * false — подключаться нельзя (нет активного тарифа или не импортирован .ovpn):
      * щит гаснет, нажатие не уходит в движок. Подпись и причина — на экране.
      */
     enabled: Boolean = true,
     /**
-     * Идёт подключение. Такой щит ОСТАЁТСЯ нажимаемым и работает как «Отмена»:
-     * раньше `busy` глушил клик, и человек, у которого оператор режет транспорт,
-     * две минуты смотрел на «ПОДКЛЮЧЕНИЕ…» без возможности остановить перебор.
+     * Идёт подключение. Такой щит ОСТАЁТСЯ нажимаемым и работает как «Отмена».
      */
     connecting: Boolean = false
 ) {
@@ -77,8 +102,14 @@ fun ShieldConnectButton(
     val phase by transition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(2200, easing = LinearEasing)),
+        animationSpec = infiniteRepeatable(tween(2400, easing = LinearEasing)),
         label = "phase"
+    )
+    val spin by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(9000, easing = LinearEasing)),
+        label = "spin"
     )
     val pulse by transition.animateFloat(
         initialValue = 0.82f,
@@ -86,6 +117,16 @@ fun ShieldConnectButton(
         animationSpec = infiniteRepeatable(tween(1600, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "pulse"
     )
+    // Медленный оборот самих орбит вокруг шара: у каждой свой наклон, направление и число оборотов.
+    val orbitAngle by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(18000, easing = LinearEasing)),
+        label = "orbitAngle"
+    )
+
+    // Геометрия Земли в координатах 1024×1024 — как в предыдущем варианте (каркасный шар).
+    val globeR = 318f
 
     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = modifier) {
         Box(
@@ -94,226 +135,425 @@ fun ShieldConnectButton(
                 .clickable(enabled = enabled && (!busy || connecting)) { onClick() },
             contentAlignment = Alignment.Center
         ) {
-            // Пути парсим один раз на композицию (вне draw-лямбды: remember —
-            // @Composable и внутри Canvas недоступен).
             val shield = remember { PathParser().parsePathString(ShieldArt.SHIELD_PATH_1024).toPath() }
             val jb = remember { PathParser().parsePathString(ShieldArt.JB_PATH_1024).toPath() }
             val measure = remember(shield) { PathMeasure().apply { setPath(shield, false) } }
 
             Canvas(modifier = Modifier.size(shieldSize)) {
-                // Вся графика — в системе координат иконки (1024x1024) и один раз
-                // масштабируется под размер кнопки: геометрия и монограмма
-                // совпадают с ярлыком приложения пиксель в пиксель.
                 val k = size.width / 1024f
+                val cx = 512f
+                val cy = 512f
                 val len = measure.length
+                val center = Offset(cx, cy)
+                val activity = (when {
+                    connected -> 1f
+                    connecting -> 0.92f
+                    enabled -> 0.66f
+                    else -> 0.42f
+                }) * (if (enabled || connecting) 1f else 0.55f)
+                val beams = when {
+                    connected -> 1f
+                    connecting -> 0.85f
+                    else -> 0.5f
+                }
 
-                // Фирменный неон: cyan → синий → фиолетовый.
                 val rim = Brush.linearGradient(
                     colors = listOf(JBCyan, JBBlue, JBViolet),
                     start = Offset(0f, 0f),
                     end = Offset(1024f, 1024f)
                 )
+                val jbBrush = Brush.linearGradient(
+                    colors = listOf(Color(0xFF45D6F5), Color(0xFF6FA8FF), Color(0xFFA78BFA)),
+                    start = Offset(300f, 330f),
+                    end = Offset(740f, 640f)
+                )
+                val globeClip = Path().apply {
+                    addOval(Rect(cx - globeR, cy - globeR, cx + globeR, cy + globeR))
+                }
+                val twoPi = 2.0 * Math.PI
 
-                withTransform({ scale(k, k, pivot = Offset.Zero) }) {
-                    // 0) Официальная подложка: чёрный скруглённый квадрат,
-                    // как на иконке приложения. Щит внутри неё не «плавает»
-                    // на фоне экрана, а выглядит единым знаком бренда.
-                    val plateInset = 18f
-                    val plateSize = 1024f - plateInset * 2f
-                    drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(Color(0xFF0B0820), Color(0xFF03020A)),
-                            startY = 0f,
-                            endY = 1024f
-                        ),
-                        topLeft = Offset(plateInset, plateInset),
-                        size = Size(plateSize, plateSize),
-                        cornerRadius = CornerRadius(220f, 220f)
-                    )
-                    drawRoundRect(
-                        color = Color.White.copy(alpha = 0.07f),
-                        topLeft = Offset(plateInset, plateInset),
-                        size = Size(plateSize, plateSize),
-                        cornerRadius = CornerRadius(220f, 220f),
-                        style = Stroke(width = 2f)
-                    )
-                    val ringBase = when {
-                        connected -> 0.95f
-                        connecting -> 0.75f
-                        else -> 0.38f
-                    }
-                    drawRoundRect(
-                        brush = rim,
-                        topLeft = Offset(8f, 8f),
-                        size = Size(1008f, 1008f),
-                        cornerRadius = CornerRadius(232f, 232f),
-                        style = Stroke(width = 4f),
-                        alpha = ringBase * (0.75f + 0.25f * pulse) * (if (enabled || connecting) 1f else 0.45f)
-                    )
+                // Текущий наклон орбиты: базовая траектория + собственное вращение (drift — целое,
+                // поэтому в конце 18-секундного цикла картинка бесшовно повторяется).
+                fun tiltOf(o: OrbitSpec): Float = o.tilt + orbitAngle * 360f * o.drift
 
-                    // Щит внутри подложки: оставляем поля, как на официальном знаке.
-                    withTransform({ scale(0.84f, 0.84f, pivot = Offset(512f, 512f)) }) {
-                    // 1) Неоновое свечение вокруг щита.
-                    val glow = (when {
-                        connected -> 0.62f
-                        // Подключение: щит «дышит» ярче обычного — видно, что идёт работа.
-                        connecting -> 0.48f
-                        else -> 0.24f
-                    }) * pulse * (if (enabled || connecting) 1f else 0.45f)
-                    drawPath(
-                        path = shield,
-                        color = JBViolet.copy(alpha = 0.07f * glow),
-                        style = Stroke(width = 64f, cap = StrokeCap.Round)
-                    )
-                    drawPath(
-                        path = shield,
-                        color = JBCyan.copy(alpha = 0.10f * glow),
-                        style = Stroke(width = 46f, cap = StrokeCap.Round)
-                    )
-                    drawPath(
-                        path = shield,
-                        color = JBViolet.copy(alpha = 0.14f * glow),
-                        style = Stroke(width = 28f, cap = StrokeCap.Round)
-                    )
-                    drawPath(
-                        path = shield,
-                        color = JBCyan.copy(alpha = 0.20f * glow),
-                        style = Stroke(width = 14f, cap = StrokeCap.Round)
-                    )
+                // Точка на орбите + признак «перед Землёй» (нижняя половина эллипса НА ЭКРАНЕ).
+                fun orbitPoint(o: OrbitSpec, t: Float): Pair<Offset, Boolean> {
+                    val lx = o.rx * cos(t.toDouble())
+                    val ly = o.ry * sin(t.toDouble())
+                    val rad = Math.toRadians(tiltOf(o).toDouble())
+                    val ct = cos(rad)
+                    val st = sin(rad)
+                    val dx = (lx * ct - ly * st).toFloat()
+                    val dy = (lx * st + ly * ct).toFloat()
+                    val wx = cx + dx
+                    val wy = cy + dy
+                    // Передняя дуга — та, что ниже центра шара на экране; так орбиты
+                    // остаются пространственно корректными при любом угле поворота.
+                    return Offset(wx, wy) to (dy >= 0f)
+                }
 
-                    // 2) Внутренняя заливка — тот же градиент, что на иконке.
-                    drawPath(
-                        path = shield,
-                        brush = Brush.verticalGradient(
+                // Вспышка-звезда (как на референсе) в точке орбиты.
+                fun drawFlare(p: Offset, o: OrbitSpec, strength: Float, radius: Float) {
+                    if (strength <= 0.04f) return
+                    val s = strength.coerceIn(0f, 1f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
                             colors = listOf(
-                                Color(0xFF121A46),
-                                Color(0xFF0A1030),
-                                Color(0xFF040818)
-                            ),
-                            startY = 56f,
-                            endY = 988f
-                        )
-                    )
-                    // мягкий блик сверху — объём
-                    drawPath(
-                        path = shield,
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.06f),
+                                Color.White.copy(alpha = 0.88f * s),
+                                o.glow.copy(alpha = 0.48f * s),
                                 Color.Transparent
                             ),
-                            startY = 56f,
-                            endY = 563f
-                        )
+                            center = p,
+                            radius = radius
+                        ),
+                        radius = radius,
+                        center = p
                     )
+                    drawCircle(color = Color.White.copy(alpha = 0.96f * s), radius = radius * 0.17f, center = p)
+                    val ray = radius * 0.58f
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.58f * s),
+                        start = Offset(p.x - ray, p.y), end = Offset(p.x + ray, p.y),
+                        strokeWidth = 1.7f, cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.58f * s),
+                        start = Offset(p.x, p.y - ray), end = Offset(p.x, p.y + ray),
+                        strokeWidth = 1.7f, cap = StrokeCap.Round
+                    )
+                }
 
-                    // 2a) Объём: нижняя внутренняя тень + блик слева сверху.
-                    // Без них щит выглядит плоским; с ними — как 3D-иконка.
-                    clipPath(shield) {
-                        drawRect(
-                            brush = Brush.verticalGradient(
-                                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.55f)),
-                                startY = 470f,
-                                endY = 990f
-                            )
-                        )
+                fun drawOrbitBase(o: OrbitSpec) {
+                    withTransform({ rotate(degrees = tiltOf(o), pivot = center) }) {
+                        // Весь эллипс — тонкая орбита (задняя часть скрывается шаром).
                         drawOval(
-                            brush = Brush.radialGradient(
-                                colors = listOf(Color.White.copy(alpha = 0.16f), Color.Transparent),
-                                center = Offset(360f, 320f),
-                                radius = 300f
-                            ),
-                            topLeft = Offset(140f, 140f),
-                            size = androidx.compose.ui.geometry.Size(520f, 420f)
-                        )
-                        drawRect(
-                            brush = Brush.horizontalGradient(
-                                colors = listOf(Color.White.copy(alpha = 0.10f), Color.Transparent),
-                                startX = 262f,
-                                endX = 360f
-                            ),
-                            topLeft = Offset(262f, 232f),
-                            size = androidx.compose.ui.geometry.Size(100f, 520f)
+                            color = o.color.copy(alpha = (0.17f + 0.16f * activity) * pulse),
+                            topLeft = Offset(cx - o.rx, cy - o.ry),
+                            size = Size(o.rx * 2f, o.ry * 2f),
+                            style = Stroke(width = o.width * 0.62f)
                         )
                     }
+                }
 
-                    // 2b) ПОДКЛЮЧЕНО: щит дополнительно «загорается» фирменным неоном.
-                    if (connected) {
+                fun drawOrbitFront(o: OrbitSpec) {
+                    // Передняя (нижняя на экране) половина орбиты — строим по тем же
+                    // точкам orbitPoint, что и искры, поэтому дуга и вспышки всегда совпадают
+                    // при любом угле вращения орбиты.
+                    val frontPath = Path()
+                    val steps = 72
+                    var drawing = false
+                    for (i in 0..steps) {
+                        val t = i.toFloat() / steps * (2f * Math.PI.toFloat())
+                        val (p, front) = orbitPoint(o, t)
+                        if (front) {
+                            if (drawing) frontPath.lineTo(p.x, p.y) else frontPath.moveTo(p.x, p.y)
+                            drawing = true
+                        } else {
+                            drawing = false
+                        }
+                    }
+                    drawPath(
+                        path = frontPath,
+                        color = o.color.copy(alpha = (0.42f * activity + 0.12f).coerceIn(0f, 0.95f)),
+                        style = Stroke(width = o.width * 0.88f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                    // Две статичные звёздочки на передней дуге (мерцают).
+                    for (i in 0 until 2) {
+                        val t = (o.phase * twoPi + i * 2.37 + o.tilt.toDouble() * 0.02).toFloat()
+                        val (p, front) = orbitPoint(o, t)
+                        if (front) {
+                            val tw = (0.55f + 0.45f * sin(spin * twoPi + i * 1.9).toFloat()).coerceIn(0.25f, 1f)
+                            drawFlare(p, o, strength = 0.50f * activity * tw, radius = 20f)
+                        }
+                    }
+                }
+
+                fun drawComet(o: OrbitSpec) {
+                    val raw = o.phase * twoPi + spin.toDouble() * o.speed * o.dir * twoPi
+                    val headT = (((raw % twoPi) + twoPi) % twoPi)
+                    val trail = 0.66
+                    val steps = 16
+                    var prevP: Offset? = null
+                    var prevFront = false
+                    for (i in 0..steps) {
+                        val t = headT - trail * i / steps
+                        val (p, front) = orbitPoint(o, t.toFloat())
+                        if (i > 0 && prevP != null && front && prevFront) {
+                            val f = 1f - i.toFloat() / steps
+                            val alpha = (f * f * 0.95f * activity).coerceIn(0f, 1f)
+                            drawLine(
+                                color = o.color.copy(alpha = alpha),
+                                start = prevP,
+                                end = p,
+                                strokeWidth = (o.width * (0.35f + 0.65f * f)),
+                                cap = StrokeCap.Round
+                            )
+                        }
+                        prevP = p
+                        prevFront = front
+                    }
+                    val (headP, headFront) = orbitPoint(o, (headT % twoPi).toFloat())
+                    if (headFront) {
+                        drawFlare(headP, o, strength = 0.95f * activity, radius = 30f)
+                    }
+                }
+
+                withTransform({ scale(k, k, pivot = Offset.Zero) }) {
+                    /* 0) Атмосферное свечение вокруг Земли и орбит. */
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                JBViolet.copy(alpha = 0.16f * activity * pulse),
+                                JBCyan.copy(alpha = 0.13f * activity * pulse),
+                                Color.Transparent
+                            ),
+                            center = center,
+                            radius = 500f
+                        ),
+                        radius = 500f,
+                        center = center
+                    )
+
+                    /* 1) Задние части орбит (за Землёй). */
+                    SHIELD_ORBITS.forEach { drawOrbitBase(it) }
+
+                    /* 2) Земной шар — прежний каркасный вариант: океан, параллели и вращающиеся меридианы. */
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color(0xFF1B4B9C).copy(alpha = 0.92f),
+                                Color(0xFF0B2150),
+                                Color(0xFF050B1E),
+                                Color(0xFF03050E)
+                            ),
+                            center = Offset(cx - 100f, cy - 115f),
+                            radius = globeR * 1.55f
+                        ),
+                        radius = globeR,
+                        center = center
+                    )
+                    clipPath(globeClip) {
+                        // Параллели (горизонтальные эллипсы).
+                        val lats = listOf(-0.62f, -0.34f, 0f, 0.34f, 0.62f)
+                        for (lf in lats) {
+                            val y = cy + lf * globeR
+                            val halfW = sqrt((globeR * globeR - (lf * globeR) * (lf * globeR)).coerceAtLeast(0f).toDouble()).toFloat() * 0.99f
+                            if (halfW > 12f) {
+                                val h = halfW * 0.20f
+                                drawOval(
+                                    color = JBCyan.copy(
+                                        alpha = (0.13f + 0.12f * activity) * (if (lf == 0f) 1.35f else 1f)
+                                    ),
+                                    topLeft = Offset(cx - halfW, y - h / 2f),
+                                    size = Size(halfW * 2f, h),
+                                    style = Stroke(width = if (lf == 0f) 3.4f else 2.2f)
+                                )
+                            }
+                        }
+                        // Меридианы: при движении spin шар «вращается».
+                        for (i in 0 until 6) {
+                            val lon = i * Math.PI / 6.0 + spin * 2.0 * Math.PI
+                            val halfW = globeR * abs(sin(lon)).toFloat()
+                            val edgeBoost = (0.45f + 0.55f * abs(cos(lon)).toFloat())
+                            drawOval(
+                                color = JBCyan.copy(alpha = (0.10f + 0.13f * activity) * edgeBoost),
+                                topLeft = Offset(cx - halfW, cy - globeR),
+                                size = Size(halfW * 2f, globeR * 2f),
+                                style = Stroke(width = 2.2f)
+                            )
+                        }
+                        // Мягкий блик сверху слева и тень снизу.
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(Color.White.copy(alpha = 0.14f), Color.Transparent),
+                                center = Offset(cx - 120f, cy - 140f),
+                                radius = 270f
+                            ),
+                            radius = 270f,
+                            center = Offset(cx - 120f, cy - 140f)
+                        )
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f)),
+                                startY = cy + 40f,
+                                endY = cy + globeR
+                            ),
+                            topLeft = Offset(cx - globeR, cy - globeR),
+                            size = Size(globeR * 2f, globeR * 2f)
+                        )
+                        // Медленная световая волна-сканер по диску.
+                        val scanX = cx - globeR + (spin * 2f % 1f) * globeR * 2f
+                        drawRect(
+                            brush = Brush.horizontalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    JBCyan.copy(alpha = 0.08f * activity),
+                                    Color.Transparent
+                                ),
+                                startX = scanX - 70f,
+                                endX = scanX + 70f
+                            ),
+                            topLeft = Offset(cx - globeR, cy - globeR),
+                            size = Size(globeR * 2f, globeR * 2f)
+                        )
+                    }
+                    // Неоновая атмосфера-обводка Земли.
+                    drawCircle(
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                JBCyan.copy(alpha = 0.72f * activity + 0.08f),
+                                JBBlue.copy(alpha = 0.45f * activity + 0.06f),
+                                JBViolet.copy(alpha = 0.60f * activity + 0.06f)
+                            ),
+                            start = Offset(cx - globeR, cy - globeR),
+                            end = Offset(cx + globeR, cy + globeR)
+                        ),
+                        radius = globeR,
+                        center = center,
+                        style = Stroke(width = 5f)
+                    )
+
+                    /* 3) Передние дуги орбит и летящие по ним энергетические искры. */
+                    SHIELD_ORBITS.forEach {
+                        drawOrbitFront(it)
+                        drawComet(it)
+                    }
+
+                    /* 4) Щит JB перед Землёй — оставляем таким же, как в тестовой сборке. */
+                    withTransform({ scale(0.54f, 0.54f, pivot = Offset(512f, 512f)) }) {
+                        val glow = (when {
+                            connected -> 0.66f
+                            connecting -> 0.52f
+                            else -> 0.24f
+                        }) * pulse * (if (enabled || connecting) 1f else 0.45f)
+                        drawPath(
+                            path = shield,
+                            color = JBViolet.copy(alpha = 0.07f * glow),
+                            style = Stroke(width = 120f, cap = StrokeCap.Round)
+                        )
+                        drawPath(
+                            path = shield,
+                            color = JBCyan.copy(alpha = 0.10f * glow),
+                            style = Stroke(width = 86f, cap = StrokeCap.Round)
+                        )
+                        drawPath(
+                            path = shield,
+                            color = JBViolet.copy(alpha = 0.15f * glow),
+                            style = Stroke(width = 52f, cap = StrokeCap.Round)
+                        )
+                        drawPath(
+                            path = shield,
+                            color = JBCyan.copy(alpha = 0.22f * glow),
+                            style = Stroke(width = 24f, cap = StrokeCap.Round)
+                        )
+
+                        drawPath(
+                            path = shield,
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color(0xFF121A46),
+                                    Color(0xFF0A1030),
+                                    Color(0xFF040818)
+                                ),
+                                startY = 56f,
+                                endY = 988f
+                            )
+                        )
+                        drawPath(
+                            path = shield,
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = 0.06f),
+                                    Color.Transparent
+                                ),
+                                startY = 56f,
+                                endY = 563f
+                            )
+                        )
                         clipPath(shield) {
                             drawRect(
                                 brush = Brush.verticalGradient(
-                                    colors = listOf(
-                                        JBCyan.copy(alpha = 0.20f),
-                                        JBBlue.copy(alpha = 0.14f),
-                                        JBViolet.copy(alpha = 0.22f)
+                                    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.55f)),
+                                    startY = 470f,
+                                    endY = 990f
+                                )
+                            )
+                            drawOval(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(Color.White.copy(alpha = 0.16f), Color.Transparent),
+                                    center = Offset(360f, 320f),
+                                    radius = 300f
+                                ),
+                                topLeft = Offset(140f, 140f),
+                                size = Size(520f, 420f)
+                            )
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    colors = listOf(Color.White.copy(alpha = 0.10f), Color.Transparent),
+                                    startX = 262f,
+                                    endX = 360f
+                                ),
+                                topLeft = Offset(262f, 232f),
+                                size = Size(100f, 520f)
+                            )
+                        }
+                        if (connected) {
+                            clipPath(shield) {
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        colors = listOf(
+                                            JBCyan.copy(alpha = 0.20f),
+                                            JBBlue.copy(alpha = 0.14f),
+                                            JBViolet.copy(alpha = 0.22f)
+                                        )
                                     )
                                 )
+                            }
+                        }
+                        drawPath(
+                            path = shield,
+                            brush = rim,
+                            style = Stroke(width = 14f, cap = StrokeCap.Round)
+                        )
+                        drawPath(
+                            path = shield,
+                            color = Color.White.copy(alpha = 0.18f),
+                            style = Stroke(width = 4f)
+                        )
+                        withTransform({ translate(-6f, -8f) }) {
+                            drawPath(path = jb, color = Color.White.copy(alpha = 0.22f))
+                        }
+                        drawPath(
+                            path = jb,
+                            brush = jbBrush,
+                            alpha = when {
+                                connected -> 1f
+                                connecting -> 0.9f
+                                enabled -> 0.72f
+                                else -> 0.38f
+                            }
+                        )
+                        val count = when {
+                            connected -> 20
+                            connecting -> 14
+                            else -> 8
+                        }
+                        for (i in 0 until count) {
+                            val f = ((phase + i.toFloat() / count) % 1f)
+                            val pos = measure.getPosition(f * len)
+                            val trail = 1f - i.toFloat() / count
+                            drawCircle(
+                                color = JBCyan.copy(alpha = (0.25f + 0.75f * trail) * beams),
+                                radius = (8f + 9f * trail) * beams,
+                                center = pos
                             )
                         }
                     }
-
-                    // 3) Неоновый контур.
-                    drawPath(
-                        path = shield,
-                        brush = rim,
-                        style = Stroke(width = 8f, cap = StrokeCap.Round)
-                    )
-                    drawPath(
-                        path = shield,
-                        color = Color.White.copy(alpha = 0.18f),
-                        style = Stroke(width = 2f)
-                    )
-
-                    // 3b) Монограмма JB — те же пути, что на иконке.
-                    // Светлая копия со сдвигом даёт эффект выдавленных букв.
-                    withTransform({ translate(-4f, -5f) }) {
-                        drawPath(path = jb, color = Color.White.copy(alpha = 0.22f))
-                    }
-                    drawPath(
-                        path = jb,
-                        brush = Brush.linearGradient(
-                            colors = listOf(Color(0xFF45D6F5), Color(0xFF6FA8FF), Color(0xFFA78BFA)),
-                            start = Offset(300f, 330f),
-                            end = Offset(740f, 640f)
-                        ),
-                        alpha = when {
-                            connected -> 1f
-                            connecting -> 0.9f
-                            enabled -> 0.72f
-                            else -> 0.38f
-                        }
-                    )
-
-                    // 4) Бегущие пиксели по периметру (усилены при подключении).
-                    val count = when {
-                        connected -> 20
-                        connecting -> 14
-                        else -> 8
-                    }
-                    val beams = if (connected || connecting) 1f else 0.45f
-                    for (i in 0 until count) {
-                        val f = ((phase + i.toFloat() / count) % 1f)
-                        val pos = measure.getPosition(f * len)
-                        val trail = 1f - i.toFloat() / count
-                        val radius = (1.8f + 2.2f * trail) * density * beams / k
-                        drawCircle(
-                            color = JBCyan.copy(alpha = (0.25f + 0.75f * trail) * beams),
-                            radius = radius,
-                            center = pos
-                        )
-                    }
-                    } // закрываем масштаб щита внутри подложки
                 }
             }
-
-            // Монограмма JB рисуется в Canvas теми же путями, что и на иконке —
-            // поэтому кнопка и ярлык приложения выглядят одинаково.
         }
 
-        Spacer(Modifier.height(18.dp))
-        // Подпись = состояние щита: CONNECT — подключено, DISCONNECT — отключено,
-        // ОТМЕНА — идёт подключение (то же нажатие его останавливает).
-        // Без активного тарифа/профиля щит неактивен — об этом и говорим.
+        Spacer(Modifier.height(14.dp))
         Text(
             text = when {
                 !enabled && !connecting -> "НЕДОСТУПНО"
@@ -329,7 +569,7 @@ fun ShieldConnectButton(
     }
 }
 
-/* Небольшой помощник — декоративная дуга (используется в анимации статуса) */
+/* Небольшой помощник — декоративная точка на дуге (используется в анимации статуса) */
 internal fun ringPoint(center: Offset, radius: Float, angleDeg: Float): Offset {
     val rad = Math.toRadians(angleDeg.toDouble())
     return Offset(
