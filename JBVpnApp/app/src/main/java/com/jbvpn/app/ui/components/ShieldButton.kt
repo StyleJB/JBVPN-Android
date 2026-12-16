@@ -1,12 +1,5 @@
 package com.jbvpn.app.ui.components
 
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -16,8 +9,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -67,11 +64,11 @@ private data class OrbitSpec(
 )
 
 private val SHIELD_ORBITS = listOf(
-    OrbitSpec(452f, 166f, -22f, JBCyan, Color.White, 0.86f, 0.06f, 1f, 3.2f, 1f),
-    OrbitSpec(444f, 150f, 31f, Color(0xFFE9F6FF), JBCyan, 0.68f, 0.56f, -1f, 2.9f, -1f),
-    OrbitSpec(460f, 132f, -52f, Color(0xFFFF8A5C), JBPink, 0.78f, 0.80f, 1f, 3.0f, 2f),
-    OrbitSpec(430f, 176f, 57f, JBViolet, JBCyan, 0.60f, 0.34f, -1f, 2.5f, -2f),
-    OrbitSpec(468f, 142f, 8f, Color(0xFF7FE7FF), JBBlue, 0.94f, 0.92f, 1f, 2.1f, 1f)
+    OrbitSpec(452f, 166f, -22f, JBCyan, Color.White, 0.86f, 0.06f, 1f, 4.6f, 1f),
+    OrbitSpec(444f, 150f, 31f, Color(0xFFE9F6FF), JBCyan, 0.68f, 0.56f, -1f, 4.2f, -1f),
+    OrbitSpec(460f, 132f, -52f, Color(0xFFFF8A5C), JBPink, 0.78f, 0.80f, 1f, 4.4f, 2f),
+    OrbitSpec(430f, 176f, 57f, JBViolet, JBCyan, 0.60f, 0.34f, -1f, 3.8f, -2f),
+    OrbitSpec(468f, 142f, 8f, Color(0xFF7FE7FF), JBBlue, 0.94f, 0.92f, 1f, 3.2f, 1f)
 )
 
 /**
@@ -80,6 +77,7 @@ private val SHIELD_ORBITS = listOf(
  * световая волна-сканер и неоновая обводка. Вокруг Земли и щита по разным
  * наклонным траекториям летят энергетические искры с вспышками: часть орбит
  * проходит за шаром, часть — перед ним. Яркость и скорость зависят от VPN.
+ * Когда VPN выключен (и нет подключения), вся анимация полностью замирает.
  */
 @Composable
 fun ShieldConnectButton(
@@ -98,32 +96,30 @@ fun ShieldConnectButton(
      */
     connecting: Boolean = false
 ) {
-    val transition = rememberInfiniteTransition(label = "shield")
-    val phase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(2400, easing = LinearEasing)),
-        label = "phase"
-    )
-    val spin by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(9000, easing = LinearEasing)),
-        label = "spin"
-    )
-    val pulse by transition.animateFloat(
-        initialValue = 0.82f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(1600, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "pulse"
-    )
+    // Анимация идёт только при включённом VPN (или во время подключения).
+    // При отключении кадр замирает на текущем положении — никаких скачков.
+    val running = connected || connecting
+    var phase by remember { mutableFloatStateOf(0f) }
+    var spin by remember { mutableFloatStateOf(0f) }
+    var pulse by remember { mutableFloatStateOf(0.82f) }
     // Медленный оборот самих орбит вокруг шара: у каждой свой наклон, направление и число оборотов.
-    val orbitAngle by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(18000, easing = LinearEasing)),
-        label = "orbitAngle"
-    )
+    var orbitAngle by remember { mutableFloatStateOf(0f) }
+    var pulseT by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(running) {
+        if (!running) return@LaunchedEffect
+        var last = withFrameNanos { it }
+        while (true) {
+            val now = withFrameNanos { it }
+            val dt = ((now - last) / 1_000_000_000f).coerceIn(0f, 0.1f)
+            last = now
+            phase = (phase + dt / 2.4f) % 1f
+            spin = (spin + dt / 9f) % 1f
+            orbitAngle = (orbitAngle + dt / 18f) % 1f
+            pulseT = (pulseT + dt / 3.2f) % 1f
+            pulse = 0.82f + 0.18f * (1f - abs(pulseT * 2f - 1f))
+        }
+    }
 
     // Геометрия Земли в координатах 1024×1024 — как в предыдущем варианте (каркасный шар).
     val globeR = 318f
@@ -230,7 +226,7 @@ fun ShieldConnectButton(
                             color = o.color.copy(alpha = (0.17f + 0.16f * activity) * pulse),
                             topLeft = Offset(cx - o.rx, cy - o.ry),
                             size = Size(o.rx * 2f, o.ry * 2f),
-                            style = Stroke(width = o.width * 0.62f)
+                            style = Stroke(width = o.width * 0.70f)
                         )
                     }
                 }
@@ -255,7 +251,7 @@ fun ShieldConnectButton(
                     drawPath(
                         path = frontPath,
                         color = o.color.copy(alpha = (0.42f * activity + 0.12f).coerceIn(0f, 0.95f)),
-                        style = Stroke(width = o.width * 0.88f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                        style = Stroke(width = o.width * 0.96f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                     )
                     // Две статичные звёздочки на передней дуге (мерцают).
                     for (i in 0 until 2) {
