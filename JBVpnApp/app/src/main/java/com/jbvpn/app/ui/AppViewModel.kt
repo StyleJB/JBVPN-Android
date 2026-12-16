@@ -119,7 +119,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun runTunnelCheck() {
         if (_speed.value.checking) return
-        viewModelScope.launch {
+        viewModelScope.launch { doTunnelCheck() }
+    }
+
+    /** Контрольная проверка туннеля как suspend-шаг (для «Проверить всё»). */
+    private suspend fun doTunnelCheck() {
             _speed.value = _speed.value.copy(checking = true, checkOk = null, checkDetail = "")
             val r = try {
                 // Проверка с главного экрана должна отвечать за секунды, а не за
@@ -167,13 +171,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 checkMs = r.latencyMs,
                 checkDetail = r.detail
             )
+    }
+
+    /** «Проверить всё»: контрольная проверка туннеля (если VPN включён) → пинг → скорость. */
+    fun runAllChecks() {
+        if (_speed.value.running || _speed.value.checking) return
+        viewModelScope.launch {
+            if (VpnState.state.value.isOn) doTunnelCheck()
+            doSpeedTest(withSpeed = true)
         }
     }
 
     private fun startSpeedTest(withSpeed: Boolean) {
         if (_speed.value.running) return
-        viewModelScope.launch {
-            _speed.value = SpeedUi(running = true, phase = "Пинг…")
+        viewModelScope.launch { doSpeedTest(withSpeed) }
+    }
+
+    private suspend fun doSpeedTest(withSpeed: Boolean) {
+            // Сохраняем результат проверки туннеля (checkOk/checkExitIp/checkMs):
+            // в объединённом блоке «Тест соединения» он не должен пропадать при
+            // запуске замера скорости. Старые цифры соответствующего замера чистим.
+            _speed.value = _speed.value.copy(
+                running = true,
+                phase = "Пинг…",
+                progress = 0f,
+                error = null,
+                finishedAt = 0L,
+                ping = null,
+                downBps = if (withSpeed) 0L else _speed.value.downBps,
+                upBps = if (withSpeed) 0L else _speed.value.upBps
+            )
             try {
                 val probes = 6
                 val ping = SpeedTest.ping(count = probes) { i ->
@@ -198,7 +225,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         running = false, phase = "", progress = -1f,
                         finishedAt = System.currentTimeMillis()
                     )
-                    return@launch
+                    return@doSpeedTest
                 }
                 if (ping.received == 0) {
                     _speed.value = _speed.value.copy(
@@ -208,7 +235,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         error = "канал не отвечает — скорость не измеряем",
                         finishedAt = System.currentTimeMillis()
                     )
-                    return@launch
+                    return@doSpeedTest
                 }
 
                 _speed.value = _speed.value.copy(phase = "Скачивание…", progress = 0.3f)
@@ -264,7 +291,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     finishedAt = System.currentTimeMillis()
                 )
             }
-        }
     }
 
     private val _keys = MutableStateFlow<KeysDto?>(null)

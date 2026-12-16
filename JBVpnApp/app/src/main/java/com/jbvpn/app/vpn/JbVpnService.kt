@@ -933,14 +933,22 @@ private var lastVlessWsAlt: String? = null
             val pre = withContext(Dispatchers.IO) {
                 XrayTunnel.nodeProbe(link, ::bindDirect, ::resolveDirect)
             }
-            Diag.info("vpn", "узел напрямую, мимо VPN: ${pre.detail}, ${pre.latencyMs} мс")
+            Diag.info(
+                "vpn",
+                "узел напрямую, мимо VPN: ${pre.detail}; TCP RTT ${pre.tcpMs} мс" +
+                    (if (pre.tlsOk) ", TLS ${(pre.latencyMs - pre.tcpMs).coerceAtLeast(0)} мс" else "") +
+                    " (всего ${pre.latencyMs} мс)"
+            )
             if (pre.tcpOk) {
                 lastNodeOkAt = System.currentTimeMillis()
-                // Hysteria 2 — UDP: TCP-проба не применима, latency=0. Не показываем
+                // Hysteria 2 — UDP: TCP-проба не применима, tcpMs=0. Не показываем
                 // выдуманный «1 мс», оставляем прежнюю задержку до первого замера.
+                // ВАЖНО: «Пинг» — это чистый RTT TCP-рукопожатия (pre.tcpMs), а НЕ
+                // pre.latencyMs (там ещё TLS-рукопожатие: на смене сети/плохом канале
+                // оно занимает 2+ с и раньше попадало в UI как «пинг 2200 мс»).
                 // Рукопожатие дольше MAX_HONEST_PING_MS — это уже не «пинг», а
                 // признак мёртвого/перегруженного канала: такое число не показываем.
-                pre.latencyMs.toInt().takeIf { it in 1..MAX_HONEST_PING_MS }?.let { rtt ->
+                pre.tcpMs.toInt().takeIf { it in 1..MAX_HONEST_PING_MS }?.let { rtt ->
                     lastNodeRttMs = rtt
                     VpnState.update { it.copy(lastPingMs = rtt) }
                 }

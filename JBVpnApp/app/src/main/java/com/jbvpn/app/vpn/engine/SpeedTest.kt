@@ -137,7 +137,9 @@ object SpeedTest {
         val jitter: Int,
         val lossPct: Int,
         val sent: Int,
-        val received: Int
+        val received: Int,
+        /** Все успешные замеры по порядку (мс) — для мини-графика в UI. */
+        val samples: List<Int> = emptyList()
     ) {
         /** Оценка «годится ли канал» — для цветной плашки в UI. */
         val quality: String
@@ -238,7 +240,8 @@ object SpeedTest {
             jitter = jitter,
             lossPct = loss,
             sent = sent,
-            received = n
+            received = n,
+            samples = samples.toList()
         )
     }
 
