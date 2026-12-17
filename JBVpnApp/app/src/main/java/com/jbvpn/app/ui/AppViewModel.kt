@@ -94,7 +94,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val checkOk: Boolean? = null,
         val checkExitIp: String? = null,
         val checkMs: Long = 0L,
-        val checkDetail: String = ""
+        val checkDetail: String = "",
+        /** Живой профиль скачивания (Мбит/с по моментам замера) для графика потока. */
+        val downSeries: List<Float> = emptyList()
     )
 
     private val _speed = MutableStateFlow(SpeedUi())
@@ -199,7 +201,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 finishedAt = 0L,
                 ping = null,
                 downBps = if (withSpeed) 0L else _speed.value.downBps,
-                upBps = if (withSpeed) 0L else _speed.value.upBps
+                upBps = if (withSpeed) 0L else _speed.value.upBps,
+                downSeries = if (withSpeed) emptyList() else _speed.value.downSeries
             )
             try {
                 val probes = 6
@@ -238,11 +241,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     return@doSpeedTest
                 }
 
-                _speed.value = _speed.value.copy(phase = "Скачивание…", progress = 0.3f)
+                _speed.value = _speed.value.copy(phase = "Скачивание…", progress = 0.3f, downSeries = emptyList())
                 val downBefore = VpnState.state.value.totalDown
+                val liveSeries = ArrayList<Float>()
+                val liveStarted = System.currentTimeMillis()
+                var lastLiveAt = 0L
                 val down = SpeedTest.download { got ->
+                    val now = System.currentTimeMillis()
                     val frac = (got.toDouble() / (8.0 * 1024 * 1024)).coerceIn(0.0, 1.0)
-                    _speed.value = _speed.value.copy(progress = 0.3f + (frac * 0.4).toFloat())
+                    if (liveSeries.isEmpty() || now - lastLiveAt >= 140L) {
+                        lastLiveAt = now
+                        val secs = ((now - liveStarted).coerceAtLeast(1L)) / 1000.0
+                        val liveMbps = (got * 8.0 / 1_000_000.0 / secs).toFloat().coerceAtLeast(0f)
+                        liveSeries.add(liveMbps)
+                        while (liveSeries.size > 48) liveSeries.removeAt(0)
+                        _speed.value = _speed.value.copy(
+                            progress = 0.3f + (frac * 0.4).toFloat(),
+                            downSeries = liveSeries.toList()
+                        )
+                    } else {
+                        _speed.value = _speed.value.copy(progress = 0.3f + (frac * 0.4).toFloat())
+                    }
                 }
                 Diag.info("test", "скачивание: ${SpeedTest.mbit(down)} Мбит/с")
                 // Сверка: если скачивание реально прошло, а счётчик ядра не вырос —
