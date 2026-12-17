@@ -248,6 +248,12 @@ fun ShieldConnectButton(
                             drawing = false
                         }
                     }
+                    // Мягкий неоновый ореол под передней дугой — глубина и объём.
+                    drawPath(
+                        path = frontPath,
+                        color = o.color.copy(alpha = (0.13f * activity + 0.03f).coerceIn(0f, 0.5f)),
+                        style = Stroke(width = o.width * 1.9f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
                     drawPath(
                         path = frontPath,
                         color = o.color.copy(alpha = (0.42f * activity + 0.12f).coerceIn(0f, 0.95f)),
@@ -392,6 +398,38 @@ fun ShieldConnectButton(
                             topLeft = Offset(cx - globeR, cy - globeR),
                             size = Size(globeR * 2f, globeR * 2f)
                         )
+                        // Вращающаяся радарная развёртка по диску (только при активном VPN).
+                        if (running) {
+                            withTransform({ rotate(degrees = (orbitAngle * 720f) % 360f - 90f, pivot = center) }) {
+                                drawArc(
+                                    brush = Brush.sweepGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            JBCyan.copy(alpha = 0.16f * activity),
+                                            JBCyan.copy(alpha = 0.03f * activity),
+                                            Color.Transparent
+                                        ),
+                                        center = center
+                                    ),
+                                    startAngle = 0f,
+                                    sweepAngle = 58f,
+                                    useCenter = true,
+                                    topLeft = Offset(cx - globeR, cy - globeR),
+                                    size = Size(globeR * 2f, globeR * 2f)
+                                )
+                            }
+                            // Тонкая световая дуга-лимб по верхней кромке.
+                            val arcA = (orbitAngle * 360f) % 360f
+                            drawArc(
+                                color = JBCyan.copy(alpha = 0.30f * activity),
+                                startAngle = arcA,
+                                sweepAngle = 52f,
+                                useCenter = false,
+                                topLeft = Offset(cx - globeR + 26f, cy - globeR + 26f),
+                                size = Size((globeR - 26f) * 2f, (globeR - 26f) * 2f),
+                                style = Stroke(width = 2.4f, cap = StrokeCap.Round)
+                            )
+                        }
                     }
                     // Неоновая атмосфера-обводка Земли.
                     drawCircle(
@@ -408,6 +446,24 @@ fun ShieldConnectButton(
                         center = center,
                         style = Stroke(width = 5f)
                     )
+
+                    // Расходящиеся импульс-кольца от щита/Земли при активном VPN.
+                    if (running) {
+                        val ring1 = phase
+                        val ring2 = (phase + 0.5f) % 1f
+                        drawCircle(
+                            color = JBCyan.copy(alpha = (1f - ring1) * 0.20f * activity),
+                            radius = globeR + 24f + ring1 * 120f,
+                            center = center,
+                            style = Stroke(width = 3.2f)
+                        )
+                        drawCircle(
+                            color = JBViolet.copy(alpha = (1f - ring2) * 0.16f * activity),
+                            radius = globeR + 24f + ring2 * 120f,
+                            center = center,
+                            style = Stroke(width = 2.4f)
+                        )
+                    }
 
                     /* 3) Передние дуги орбит и летящие по ним энергетические искры. */
                     SHIELD_ORBITS.forEach {
@@ -506,6 +562,44 @@ fun ShieldConnectButton(
                                 )
                             }
                         }
+                        // Техно-сетка и бегущая сканирующая полоса внутри щита.
+                        clipPath(shield) {
+                            val gridAlpha = (0.035f + 0.045f * activity)
+                            for (gx in 1..7) {
+                                val x = 120f + gx * 98f
+                                drawLine(
+                                    color = JBCyan.copy(alpha = gridAlpha),
+                                    start = Offset(x, 70f),
+                                    end = Offset(x, 970f),
+                                    strokeWidth = 1.6f
+                                )
+                            }
+                            for (gy in 1..8) {
+                                val y = 70f + gy * 100f
+                                drawLine(
+                                    color = JBCyan.copy(alpha = gridAlpha),
+                                    start = Offset(110f, y),
+                                    end = Offset(914f, y),
+                                    strokeWidth = 1.6f
+                                )
+                            }
+                            if (running) {
+                                val scanY = 70f + ((spin * 2f) % 1f) * 900f
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            JBCyan.copy(alpha = 0.11f * activity),
+                                            Color.Transparent
+                                        ),
+                                        startY = scanY - 65f,
+                                        endY = scanY + 65f
+                                    ),
+                                    topLeft = Offset(100f, scanY - 65f),
+                                    size = Size(824f, 130f)
+                                )
+                            }
+                        }
                         drawPath(
                             path = shield,
                             brush = rim,
@@ -544,6 +638,10 @@ fun ShieldConnectButton(
                                 center = pos
                             )
                         }
+                        // Голова энергетического импульса на контуре щита.
+                        val headPos = measure.getPosition((phase % 1f) * len)
+                        drawCircle(color = JBCyan.copy(alpha = 0.20f * beams), radius = 26f * beams, center = headPos)
+                        drawCircle(color = Color.White.copy(alpha = 0.82f * beams), radius = 6.5f * beams, center = headPos)
                     }
                 }
             }

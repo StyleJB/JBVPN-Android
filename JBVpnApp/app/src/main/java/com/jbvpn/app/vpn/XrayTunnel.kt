@@ -67,26 +67,18 @@ object XrayTunnel {
     /**
      * Контрольные адреса «есть ли интернет вообще».
      *
-     * Раньше здесь был единственный `https://1.1.1.1/cdn-cgi/trace`. Это адрес
-     * **Cloudflare**, а его диапазоны в РФ с июня 2025 блокируются/режутся у
-     * операторов — то есть проба падала НЕ из-за отсутствия интернета, а из-за
-     * самого контрольного адреса. Приложение в этот момент показывало
-     * «не проходит и обычный HTTPS без VPN — интернета нет» и не пробовало другие
-     * узлы, хотя сеть была рабочая. Теперь адреса НЕ Cloudflare и их несколько:
-     * проходим, если ответил хотя бы один.
+     * Только собственные домены JB VPN. Сторонние контрольные адреса
+     * (gstatic, detectportal, captive.apple, Cloudflare) на части сетей
+     * блокируются по SNI/DPI или отвечают таймаутом (в отчёте 1.6.69 все три
+     * дали Read timed out при рабочем узле — приложение писало «контрольные
+     * адреса недоступны» и зря переподключало живой транспорт).
+     * /app/version.json — маленький статический файл (200 OK, ~455 байт) на трёх
+     * разных фронтах, без БД и лимитов API; проходим, если ответил хотя бы один.
      */
     private val CONNECTIVITY_URLS = listOf(
-        // Только HTTPS. Раньше первые адреса были http:// и Android с
-        // network_security_config (cleartextTrafficPermitted=false) обрывал их
-        // с UnknownServiceException: CLEARTEXT ... not permitted. Проба считала
-        // это отказом сети, сторож объявлял «канал мёртв» и переподключался
-        // каждые ~2 минуты при полностью рабочем туннеле.
-        // 204 — самый дешёвый ответ: тело не передаётся вовсе.
-        // Три адреса: пул из трёх потоков опрашивает их одной волной, без второго
-        // круга таймаутов на мёртвом канале.
-        "https://connectivitycheck.gstatic.com/generate_204",
-        "https://www.gstatic.com/generate_204",
-        "https://detectportal.firefox.com/success.txt"
+        "https://jbvpn.ru/app/version.json",
+        "https://jbvpn.art/app/version.json",
+        "https://jbvpn.online/app/version.json"
     )
 
     /**
@@ -96,17 +88,13 @@ object XrayTunnel {
      * секунды, а полный перебор с IP-эхом занимал до 17 секунд (ровно это видно
      * в отчёте с телефона: «проба: 16904 мс»). Пока проба «думает», туннель
      * считается непроверенным, и сторож принимает решения по устаревшим данным.
+     * Используем те же собственные статические адреса — без Google/Firefox,
+     * которые на сетях операторов дают RST/таймаут при живом туннеле.
      */
     private val QUICK_PROBE_URLS = listOf(
-        // HTTPS обязателен: см. комментарий к CONNECTIVITY_URLS выше.
-        // Только Google-адреса: в отчёте 1.6.10 (Android 16, realme) сторож три
-        // раза подряд получал SSLHandshakeException «connection closed» от
-        // captive.apple.com и detectportal.firefox.com ПРИ ЖИВОМ туннеле
-        // («трафик через TUN есть» за минуту до этого) и пересобирал рабочий
-        // туннель. Домены-«каптивы» ради этого держать в быстрой пробе нельзя.
-        "https://connectivitycheck.gstatic.com/generate_204",
-        "https://www.gstatic.com/generate_204",
-        "https://www.google.com/generate_204"
+        "https://jbvpn.ru/app/version.json",
+        "https://jbvpn.art/app/version.json",
+        "https://jbvpn.online/app/version.json"
     )
 
     /**

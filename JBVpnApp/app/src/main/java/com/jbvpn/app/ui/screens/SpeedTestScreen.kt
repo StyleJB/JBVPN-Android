@@ -45,8 +45,10 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jbvpn.app.ui.AppViewModel
@@ -108,6 +110,7 @@ fun SpeedTestScreen(vm: AppViewModel, onBack: () -> Unit) {
     val pingAvg = ping?.avg?.takeIf { it > 0 } ?: state.lastPingMs.takeIf { it > 0 }
     val downMbps = if (speed.downBps > 0) speed.downBps * 8.0 / 1_000_000.0 else null
     val upMbps = if (speed.upBps > 0) speed.upBps * 8.0 / 1_000_000.0 else null
+    val downSeries = speed.downSeries
 
     Column(
         modifier = Modifier
@@ -173,6 +176,7 @@ fun SpeedTestScreen(vm: AppViewModel, onBack: () -> Unit) {
                     progress = speed.progress,
                     downMbps = downMbps,
                     upMbps = upMbps,
+                    series = downSeries,
                     pulse = pulse,
                     shimmer = shimmer
                 )
@@ -214,6 +218,62 @@ fun SpeedTestScreen(vm: AppViewModel, onBack: () -> Unit) {
             }
 
             Spacer(Modifier.height(12.dp))
+
+            /* ---------- Профиль скорости: живой график потока ---------- */
+            LabPanel {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Поток скорости", color = JBTextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.weight(1f))
+                    val flowColor = when {
+                        speed.running -> JBCyan
+                        downSeries.isNotEmpty() -> JBGreen
+                        else -> JBTextSecondary
+                    }
+                    Text(
+                        when {
+                            speed.running -> speed.phase.ifBlank { "ЗАМЕР" }
+                            downSeries.isNotEmpty() -> "ПРОФИЛЬ"
+                            else -> "ОЖИДАНИЕ"
+                        },
+                        color = flowColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                SpeedSparkline(
+                    series = downSeries,
+                    downMbps = downMbps,
+                    upMbps = upMbps,
+                    running = speed.running,
+                    pulse = pulse,
+                    shimmer = shimmer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(62.dp)
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        when {
+                            speed.running && speed.phase.contains("Отдача") ->
+                                "Отдача: отправляю ${SpeedTest.UP_BYTES / (1024 * 1024)} МБ через узел…"
+                            speed.running ->
+                                "Снимаю профиль канала по мере поступления данных…"
+                            downSeries.isNotEmpty() ->
+                                "Скачивание: ${downMbps?.let { String.format(Locale.US, "%.1f", it) } ?: "—"} Мбит/с" +
+                                    (upMbps?.let { " · отдача ${String.format(Locale.US, "%.1f", it)} Мбит/с" } ?: "")
+                            else ->
+                                "Живой график Мбит/с появится во время замера скорости."
+                        },
+                        color = JBTextSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
 
             /* ---------- Пинг: мини-график + статистика ---------- */
             LabPanel {
@@ -331,33 +391,70 @@ fun SpeedTestScreen(vm: AppViewModel, onBack: () -> Unit) {
                 }
             }
 
-            /* ---------- Ход выполнения ---------- */
-            if (speed.running || speed.checking) {
-                Spacer(Modifier.height(12.dp))
+            /* ---------- Конвейер проверки: 4 этапа с бегущим импульсом ---------- */
+            Spacer(Modifier.height(12.dp))
+            val busyNow = speed.running || speed.checking
+            val pingNow = speed.ping
+            val stages = listOf(
+                StageItem("Туннель", when {
+                    speed.checking -> StageState.ACTIVE
+                    speed.checkOk == true -> StageState.DONE
+                    speed.checkOk == false -> StageState.FAIL
+                    else -> StageState.PENDING
+                }),
+                StageItem("Пинг", when {
+                    busyNow && speed.phase.startsWith("Пинг") -> StageState.ACTIVE
+                    pingNow != null && pingNow.received == 0 -> StageState.FAIL
+                    pingNow != null -> StageState.DONE
+                    else -> StageState.PENDING
+                }),
+                StageItem("Загрузка", when {
+                    busyNow && speed.phase.startsWith("Скачивание") -> StageState.ACTIVE
+                    downMbps != null && downMbps > 0.0 -> StageState.DONE
+                    else -> StageState.PENDING
+                }),
+                StageItem("Отдача", when {
+                    busyNow && speed.phase.startsWith("Отдача") -> StageState.ACTIVE
+                    upMbps != null && upMbps > 0.0 -> StageState.DONE
+                    else -> StageState.PENDING
+                })
+            )
+            LabPanel {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(
-                        color = JBCyan,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
+                    Text("Конвейер проверки", color = JBTextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.weight(1f))
                     val progressText = if (speed.running && speed.progress >= 0f) {
-                        " · ${(speed.progress.coerceIn(0f, 1f) * 100).roundToInt()}%"
+                        "${(speed.progress.coerceIn(0f, 1f) * 100).roundToInt()}%"
                     } else ""
                     Text(
-                        (if (speed.checking) "Проверяю выход через узел…" else speed.phase.ifBlank { "Измеряю…" }) + progressText,
-                        color = JBTextSecondary,
-                        fontSize = 12.sp
+                        when {
+                            speed.checking -> "ТУННЕЛЬ"
+                            speed.running -> "ЗАМЕР" + if (progressText.isNotBlank()) " · $progressText" else ""
+                            speed.finishedAt > 0L -> "ГОТОВО"
+                            else -> "ОЖИДАНИЕ"
+                        },
+                        color = if (busyNow) JBCyan else if (speed.finishedAt > 0L) JBGreen else JBTextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
                     )
                 }
-                if (speed.running && speed.progress >= 0f) {
+                Spacer(Modifier.height(8.dp))
+                StageTracker(
+                    stages = stages,
+                    running = busyNow,
+                    pulse = pulse,
+                    shimmer = shimmer,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (busyNow && speed.running && speed.progress >= 0f) {
                     Spacer(Modifier.height(8.dp))
                     LabProgressBar(
                         fraction = speed.progress.coerceIn(0f, 1f),
                         shimmer = shimmer,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(6.dp)
+                            .height(4.dp)
                     )
                 }
             }
@@ -442,6 +539,10 @@ fun SpeedTestScreen(vm: AppViewModel, onBack: () -> Unit) {
 
 /* ============================ Визуальные элементы ============================ */
 
+private enum class StageState { DONE, ACTIVE, FAIL, PENDING }
+
+private data class StageItem(val label: String, val state: StageState)
+
 @Composable
 private fun SpeedGauge(
     running: Boolean,
@@ -449,13 +550,23 @@ private fun SpeedGauge(
     progress: Float,
     downMbps: Double?,
     upMbps: Double?,
+    series: List<Float>,
     pulse: Float,
     shimmer: Float,
     modifier: Modifier = Modifier
 ) {
+    val scaleMax = when {
+        downMbps == null || downMbps <= 0.0 -> 100.0
+        downMbps <= 10.0 -> 10.0
+        downMbps <= 100.0 -> 100.0
+        downMbps <= 500.0 -> 500.0
+        else -> 1000.0
+    }
+    val speedFraction = downMbps?.let { (it / scaleMax).toFloat().coerceIn(0f, 1f) } ?: 0f
+    val peakMbps = maxOf(series.maxOrNull() ?: 0f, downMbps?.toFloat() ?: 0f)
     val target = when {
         running && progress >= 0f -> progress.coerceIn(0f, 1f)
-        downMbps != null && downMbps > 0 -> (downMbps / 100.0).toFloat().coerceIn(0.07f, 1f)
+        speedFraction > 0f -> speedFraction.coerceIn(0.07f, 1f)
         else -> 0.025f
     }
     val fraction by animateFloatAsState(
@@ -463,6 +574,7 @@ private fun SpeedGauge(
         animationSpec = tween(650),
         label = "gaugeFraction"
     )
+    val peakFraction = if (peakMbps > 0f) (peakMbps / scaleMax.toFloat()).coerceIn(0f, 1f) else 0f
     val centerValue = when {
         downMbps != null && downMbps > 0 -> String.format(Locale.US, "%.1f", downMbps)
         running && progress >= 0f -> "${(progress.coerceIn(0f, 1f) * 100).roundToInt()}%"
@@ -470,33 +582,57 @@ private fun SpeedGauge(
         else -> "—"
     }
     val centerSub = when {
-        downMbps != null && downMbps > 0 -> "Мбит/с ↓"
+        downMbps != null && downMbps > 0 -> "Мбит/с ↓ · 0–${scaleMax.toInt()}"
         running -> phase.ifBlank { "замер" }
         else -> "скорость ↓"
     }
 
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val stroke = 11.dp.toPx()
+            val stroke = 10.dp.toPx()
             val w = size.width
             val h = size.height
             val c = Offset(w / 2f, h / 2f)
-            val r = (minOf(w, h) / 2f - 14.dp.toPx()).coerceAtLeast(8.dp.toPx())
+            val r = (minOf(w, h) / 2f - 15.dp.toPx()).coerceAtLeast(8.dp.toPx())
             val arcTopLeft = Offset(c.x - r, c.y - r)
             val arcSize = Size(r * 2f, r * 2f)
 
-            // Деления по внешнему радиусу.
-            for (i in 0..24) {
-                val ang = Math.toRadians(135.0 + 270.0 * i / 24.0)
-                val c0 = cos(ang).toFloat()
-                val s0 = sin(ang).toFloat()
-                val inner = r + 5.dp.toPx()
-                val outer = r + if (i % 2 == 0) 9.dp.toPx() else 7.dp.toPx()
+            // Радарная развёртка внутри шкалы во время замера.
+            if (running) {
+                withTransform({ rotate(360f * shimmer, pivot = c) }) {
+                    drawArc(
+                        brush = Brush.sweepGradient(
+                            colors = listOf(Color.Transparent, JBCyan.copy(alpha = 0.13f), Color.Transparent),
+                            center = c
+                        ),
+                        startAngle = 0f,
+                        sweepAngle = 52f,
+                        useCenter = true,
+                        topLeft = arcTopLeft,
+                        size = arcSize
+                    )
+                }
+            }
+
+            // 48 делений: активные подсвечиваются по мере заполнения шкалы.
+            val ticks = 48
+            for (i in 0..ticks) {
+                val tf = i / ticks.toFloat()
+                val ang = Math.toRadians(135.0 + 270.0 * tf)
+                val major = i % 4 == 0
+                val lit = fraction > 0.03f && tf <= fraction + 0.002f
+                val inner = r + 4.5.dp.toPx()
+                val outer = r + if (major) 8.5.dp.toPx() else 6.dp.toPx()
                 drawLine(
-                    color = JBBorder.copy(alpha = if (i % 2 == 0) 0.65f else 0.32f),
-                    start = Offset(c.x + c0 * inner, c.y + s0 * inner),
-                    end = Offset(c.x + c0 * outer, c.y + s0 * outer),
-                    strokeWidth = 1.2.dp.toPx(),
+                    color = when {
+                        lit && running -> JBCyan.copy(alpha = 0.80f)
+                        lit -> JBGreen.copy(alpha = 0.55f)
+                        major -> JBBorder.copy(alpha = 0.72f)
+                        else -> JBBorder.copy(alpha = 0.30f)
+                    },
+                    start = Offset(c.x + cos(ang).toFloat() * inner, c.y + sin(ang).toFloat() * inner),
+                    end = Offset(c.x + cos(ang).toFloat() * outer, c.y + sin(ang).toFloat() * outer),
+                    strokeWidth = if (major) 1.4.dp.toPx() else 1.dp.toPx(),
                     cap = StrokeCap.Round
                 )
             }
@@ -512,11 +648,20 @@ private fun SpeedGauge(
                 style = Stroke(width = stroke, cap = StrokeCap.Round)
             )
 
-            // Заполненная дуга с неоновым градиентом.
+            // Заполненная дуга: ореол + неоновый градиент + бегущие искры + пик.
             if (fraction > 0.001f) {
                 drawArc(
+                    color = JBCyan.copy(alpha = 0.16f),
+                    startAngle = 135f,
+                    sweepAngle = 270f * fraction,
+                    useCenter = false,
+                    topLeft = arcTopLeft,
+                    size = arcSize,
+                    style = Stroke(width = stroke * 1.9f, cap = StrokeCap.Round)
+                )
+                drawArc(
                     brush = Brush.sweepGradient(
-                        colors = listOf(JBViolet, JBBlue, JBCyan, JBGreen, JBViolet),
+                        colors = listOf(JBViolet, JBBlue, JBCyan, JBGreen, JBCyan, JBViolet),
                         center = c
                     ),
                     startAngle = 135f,
@@ -526,16 +671,31 @@ private fun SpeedGauge(
                     size = arcSize,
                     style = Stroke(width = stroke, cap = StrokeCap.Round)
                 )
+                if (running || speedFraction > 0.01f) {
+                    val dotCount = 7
+                    for (i in 0 until dotCount) {
+                        val f = (((shimmer * 1.35f) + i.toFloat() / dotCount) % 1f) * fraction
+                        val da = Math.toRadians(135.0 + 270.0 * f)
+                        val p = Offset(c.x + cos(da).toFloat() * r, c.y + sin(da).toFloat() * r)
+                        val trail = 0.30f + 0.70f * (i.toFloat() / dotCount)
+                        drawCircle(color = JBCyan.copy(alpha = 0.22f * trail), radius = 5.5.dp.toPx(), center = p)
+                        drawCircle(color = Color.White.copy(alpha = 0.82f * trail), radius = 1.5.dp.toPx(), center = p)
+                    }
+                }
                 val endAng = Math.toRadians(135.0 + 270.0 * fraction)
-                val endPos = Offset(
-                    c.x + cos(endAng).toFloat() * r,
-                    c.y + sin(endAng).toFloat() * r
-                )
-                drawCircle(color = JBCyan.copy(alpha = 0.22f), radius = 10.dp.toPx(), center = endPos)
-                drawCircle(color = Color.White.copy(alpha = 0.92f), radius = 3.2.dp.toPx(), center = endPos)
+                val endPos = Offset(c.x + cos(endAng).toFloat() * r, c.y + sin(endAng).toFloat() * r)
+                drawCircle(color = JBCyan.copy(alpha = 0.25f), radius = 10.dp.toPx(), center = endPos)
+                drawCircle(color = Color.White.copy(alpha = 0.95f), radius = 3.0.dp.toPx(), center = endPos)
+            }
+            if (peakFraction > 0.02f) {
+                val pa = Math.toRadians(135.0 + 270.0 * peakFraction)
+                val p1 = Offset(c.x + cos(pa).toFloat() * (r - 6.dp.toPx()), c.y + sin(pa).toFloat() * (r - 6.dp.toPx()))
+                val p2 = Offset(c.x + cos(pa).toFloat() * (r + 7.dp.toPx()), c.y + sin(pa).toFloat() * (r + 7.dp.toPx()))
+                drawLine(Color.White.copy(alpha = 0.85f), p1, p2, 2.dp.toPx(), StrokeCap.Round)
+                drawCircle(color = JBGreen.copy(alpha = 0.30f), radius = 4.5.dp.toPx(), center = p2)
             }
 
-            // Тонкая внутренняя дуга отдачи (0–100 Мбит/с).
+            // Внутренняя дуга отдачи (0–100 Мбит/с).
             val r2 = r - 12.dp.toPx()
             if (r2 > 4.dp.toPx()) {
                 val innerTopLeft = Offset(c.x - r2, c.y - r2)
@@ -552,7 +712,16 @@ private fun SpeedGauge(
                 val upFrac = ((upMbps ?: 0.0) / 100.0).toFloat().coerceIn(0f, 1f)
                 if (upFrac > 0.001f) {
                     drawArc(
-                        color = JBGreen.copy(alpha = 0.88f),
+                        color = JBGreen.copy(alpha = 0.18f),
+                        startAngle = 135f,
+                        sweepAngle = 270f * upFrac,
+                        useCenter = false,
+                        topLeft = innerTopLeft,
+                        size = innerSize,
+                        style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                    drawArc(
+                        color = JBGreen.copy(alpha = 0.90f),
                         startAngle = 135f,
                         sweepAngle = 270f * upFrac,
                         useCenter = false,
@@ -560,27 +729,26 @@ private fun SpeedGauge(
                         size = innerSize,
                         style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
                     )
+                    val ua = Math.toRadians(135.0 + 270.0 * upFrac)
+                    val up = Offset(c.x + cos(ua).toFloat() * r2, c.y + sin(ua).toFloat() * r2)
+                    drawCircle(color = Color.White.copy(alpha = 0.90f), radius = 2.dp.toPx(), center = up)
                 }
             }
 
             // Мягкое дыхание в центре.
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(JBViolet.copy(alpha = 0.22f * pulse), Color.Transparent),
+                    colors = listOf(
+                        JBViolet.copy(alpha = 0.22f * pulse),
+                        JBCyan.copy(alpha = 0.06f * pulse),
+                        Color.Transparent
+                    ),
                     center = c,
-                    radius = r * 0.82f
+                    radius = r * 0.85f
                 ),
-                radius = r * 0.82f,
+                radius = r * 0.85f,
                 center = c
             )
-
-            // Бегущий блик по шкале (лёгкая энергия, не мешает чтению цифр).
-            val sparkAng = Math.toRadians(135.0 + 270.0 * (((shimmer + 0.35f) % 1f)))
-            val sparkPos = Offset(
-                c.x + cos(sparkAng).toFloat() * (r - stroke * 1.5f),
-                c.y + sin(sparkAng).toFloat() * (r - stroke * 1.5f)
-            )
-            drawCircle(color = JBBorder.copy(alpha = 0.35f), radius = 1.6.dp.toPx(), center = sparkPos)
         }
 
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -594,7 +762,237 @@ private fun SpeedGauge(
                 )
             )
             Spacer(Modifier.height(2.dp))
-            Text(centerSub, color = JBTextSecondary, fontSize = 10.sp, letterSpacing = 0.6.sp)
+            Text(centerSub, color = JBTextSecondary, fontSize = 10.sp, letterSpacing = 0.6.sp, textAlign = TextAlign.Center)
+        }
+    }
+}
+
+/**
+ * Живой профиль скорости (Мбит/с): плавная кривая с заливкой, светящимся
+ * остриём и бегущей линией сканера. Пока данных нет — две волны-сканера.
+ */
+@Composable
+private fun SpeedSparkline(
+    series: List<Float>,
+    downMbps: Double?,
+    upMbps: Double?,
+    running: Boolean,
+    pulse: Float,
+    shimmer: Float,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val left = 8.dp.toPx()
+        val right = w - 8.dp.toPx()
+        val top = 6.dp.toPx()
+        val bottom = h - 6.dp.toPx()
+
+        for (i in 1..3) {
+            val y = top + (bottom - top) * i / 4f
+            drawLine(color = JBBorder.copy(alpha = 0.16f), start = Offset(left, y), end = Offset(right, y), strokeWidth = 1.dp.toPx())
+        }
+        for (i in 1..5) {
+            val x = left + (right - left) * i / 6f
+            drawLine(color = JBBorder.copy(alpha = 0.08f), start = Offset(x, top), end = Offset(x, bottom), strokeWidth = 1.dp.toPx())
+        }
+        val scanX = left + (right - left) * ((shimmer + 0.18f) % 1f)
+        drawLine(
+            color = JBCyan.copy(alpha = if (running) 0.22f else 0.08f),
+            start = Offset(scanX, top),
+            end = Offset(scanX, bottom),
+            strokeWidth = 1.2.dp.toPx()
+        )
+
+        val data = series.takeLast(36)
+        if (data.isEmpty()) {
+            val midY = (top + bottom) * 0.56f
+            for (k in 0..1) {
+                val path = Path()
+                val steps = 48
+                for (i in 0..steps) {
+                    val f = i / steps.toFloat()
+                    val x = left + (right - left) * f
+                    val amp = (bottom - top) * (if (k == 0) 0.22f else 0.14f) *
+                        (if (k == 0) 0.65f + 0.35f * pulse else 1f)
+                    val y = midY + sin(f * 9.5f + shimmer * 7.2f + k * 2.1f) * amp
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                drawPath(
+                    path = path,
+                    color = if (k == 0) JBCyan.copy(alpha = 0.60f) else JBViolet.copy(alpha = 0.32f),
+                    style = Stroke(
+                        width = if (k == 0) 2.2.dp.toPx() else 1.4.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
+                )
+            }
+            return@Canvas
+        }
+
+        val maxVal = maxOf(data.maxOrNull() ?: 1f, 1f)
+        fun yOf(v: Float): Float = bottom - (bottom - top) * ((v / maxVal).coerceIn(0f, 1f))
+        val n = data.size
+        val pts = List(n) { i ->
+            val fx = if (n == 1) 1f else i / (n - 1f)
+            Offset(left + (right - left) * fx, yOf(data[i]))
+        }
+        val line = Path()
+        if (n == 1) {
+            line.moveTo(pts[0].x - 1f, pts[0].y)
+            line.lineTo(pts[0].x + 1f, pts[0].y)
+        } else {
+            line.moveTo(pts[0].x, pts[0].y)
+            val firstMid = Offset((pts[0].x + pts[1].x) / 2f, (pts[0].y + pts[1].y) / 2f)
+            line.quadraticBezierTo(pts[0].x, pts[0].y, firstMid.x, firstMid.y)
+            for (i in 1 until n - 1) {
+                val cur = pts[i]
+                val nxt = pts[i + 1]
+                val mid = Offset((cur.x + nxt.x) / 2f, (cur.y + nxt.y) / 2f)
+                line.quadraticBezierTo(cur.x, cur.y, mid.x, mid.y)
+            }
+            val last = pts[n - 1]
+            line.quadraticBezierTo(last.x, last.y, last.x, last.y)
+        }
+        val fill = Path().apply {
+            addPath(line)
+            lineTo(pts.last().x, bottom)
+            lineTo(pts.first().x, bottom)
+            close()
+        }
+        drawPath(
+            path = fill,
+            brush = Brush.verticalGradient(
+                colors = listOf(JBCyan.copy(alpha = 0.28f), JBBlue.copy(alpha = 0.10f), Color.Transparent),
+                startY = top,
+                endY = bottom
+            )
+        )
+        drawPath(
+            path = line,
+            color = JBCyan.copy(alpha = 0.18f),
+            style = Stroke(width = 7.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+        drawPath(
+            path = line,
+            brush = Brush.horizontalGradient(
+                colors = listOf(JBViolet, JBCyan, JBGreen, Color.White.copy(alpha = 0.92f)),
+                startX = left,
+                endX = right
+            ),
+            style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+        for (i in 0 until n step 3) {
+            drawCircle(color = JBCyan.copy(alpha = 0.55f), radius = 1.4.dp.toPx(), center = pts[i])
+        }
+        val head = pts.last()
+        drawCircle(color = JBCyan.copy(alpha = 0.25f * (0.7f + 0.3f * pulse)), radius = 7.5.dp.toPx(), center = head)
+        drawCircle(color = Color.White.copy(alpha = 0.95f), radius = 2.4.dp.toPx(), center = head)
+    }
+}
+
+/**
+ * Конвейер проверки: 4 узла (Туннель → Пинг → Загрузка → Отдача) на линии
+ * с бегущим импульсом. Пройденные — зелёные, активный — пульсирующий cyan.
+ */
+@Composable
+private fun StageTracker(
+    stages: List<StageItem>,
+    running: Boolean,
+    pulse: Float,
+    shimmer: Float,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier) {
+        Canvas(modifier = Modifier.fillMaxWidth().height(34.dp)) {
+            if (stages.isEmpty()) return@Canvas
+            val w = size.width
+            val y = size.height * 0.5f
+            val step = w / stages.size
+            val centers = stages.indices.map { step * (it + 0.5f) }
+            val activeIdx = stages.indexOfFirst { it.state == StageState.ACTIVE }
+            for (i in 0 until stages.size - 1) {
+                val x1 = centers[i]
+                val x2 = centers[i + 1]
+                val done = stages[i].state == StageState.DONE
+                val activeSeg = activeIdx == i ||
+                    (activeIdx == -1 && stages[i].state == StageState.DONE && stages[i + 1].state == StageState.DONE)
+                drawLine(
+                    color = if (done) JBCyan.copy(alpha = 0.65f) else JBBorder.copy(alpha = 0.65f),
+                    start = Offset(x1, y),
+                    end = Offset(x2, y),
+                    strokeWidth = 2.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                if (activeSeg && running) {
+                    val f = (shimmer * 1.6f + i * 0.33f) % 1f
+                    val px = x1 + (x2 - x1) * f
+                    drawLine(
+                        color = JBCyan.copy(alpha = 0.35f),
+                        start = Offset(x1, y),
+                        end = Offset(px, y),
+                        strokeWidth = 2.4.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                    drawCircle(color = JBCyan.copy(alpha = 0.30f), radius = 5.2.dp.toPx(), center = Offset(px, y))
+                    drawCircle(color = Color.White.copy(alpha = 0.95f), radius = 2.1.dp.toPx(), center = Offset(px, y))
+                }
+            }
+            stages.forEachIndexed { i, st ->
+                val color = when (st.state) {
+                    StageState.DONE -> JBGreen
+                    StageState.ACTIVE -> JBCyan
+                    StageState.FAIL -> JBRed
+                    StageState.PENDING -> JBBorder
+                }
+                val center = Offset(centers[i], y)
+                val rad = 9.dp.toPx()
+                if (st.state == StageState.ACTIVE) {
+                    drawCircle(
+                        color = color.copy(alpha = 0.16f + 0.10f * pulse),
+                        radius = rad + 4.dp.toPx() * pulse,
+                        center = center
+                    )
+                    drawCircle(color = color.copy(alpha = 0.35f), radius = rad + 2.dp.toPx(), center = center)
+                }
+                drawCircle(color = Color(0xFF0B1324), radius = rad, center = center)
+                drawCircle(color = color, radius = rad, center = center, style = Stroke(width = 2.dp.toPx()))
+                when (st.state) {
+                    StageState.DONE -> {
+                        drawCircle(color = color.copy(alpha = 0.25f), radius = 4.5.dp.toPx(), center = center)
+                        drawCircle(color = Color.White.copy(alpha = 0.92f), radius = 2.dp.toPx(), center = center)
+                    }
+                    StageState.ACTIVE -> {
+                        drawCircle(color = Color.White.copy(alpha = 0.92f), radius = 3.dp.toPx(), center = center)
+                    }
+                    StageState.FAIL -> {
+                        drawCircle(color = JBRed, radius = 2.6.dp.toPx(), center = center)
+                    }
+                    StageState.PENDING -> {
+                        drawCircle(color = JBBorder.copy(alpha = 0.85f), radius = 1.8.dp.toPx(), center = center)
+                    }
+                }
+            }
+        }
+        Row(modifier = Modifier.fillMaxWidth()) {
+            stages.forEach { st ->
+                val color = when (st.state) {
+                    StageState.DONE -> JBGreen
+                    StageState.ACTIVE -> JBCyan
+                    StageState.FAIL -> JBRed
+                    StageState.PENDING -> JBTextSecondary
+                }
+                Text(
+                    text = st.label,
+                    color = color,
+                    fontSize = 10.sp,
+                    fontWeight = if (st.state == StageState.ACTIVE) FontWeight.Bold else FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.weight(1f)
+                )
+            }
         }
     }
 }
