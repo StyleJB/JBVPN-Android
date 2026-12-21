@@ -221,6 +221,13 @@ private var lastVlessWsAlt: String? = null
     @Volatile
     private var lastTransports: Set<Int>? = null
 
+    /** Текущая предпочтительная сеть подтверждена ОС (NET_CAPABILITY_VALIDATED). */
+    @Volatile
+    private var lastPreferredValidated = false
+
+    /** Единственная активная задача переподключения после смены сети. */
+    private var netChangeJob: Job? = null
+
     /**
      * Удержание процессора от сна, пока служба живёт (то есть пока идёт
      * подключение или стоит туннель). Без этого Doze усыпляет процесс: ядро
@@ -903,6 +910,8 @@ private var lastVlessWsAlt: String? = null
 
         // Ссылка WS-резерва нужна уже здесь: на соте с ней мы не тратим
         // 20–40 секунд на заведомо заблокированную прямую пробу узла.
+        // Это касается и случая, когда сама заявка уже идёт по WS-ссылке
+        // (после смены сети): её предпроба — лишние 20 с до старта ядра.
         //
         // Два адреса одного фронта: основной и резервный IP. Host/SNI/путь
         // одинаковые, поэтому ключ и сертификат не меняются.
@@ -914,7 +923,7 @@ private var lastVlessWsAlt: String? = null
         ).filter { it.isNotBlank() }.distinct()
         val wsUrl = wsCandidates.getOrNull(0)
         val wsAltUrl = wsCandidates.getOrNull(1)
-        val skipDirectProbe = cellular && !wsUrl.isNullOrBlank() && link.network != "ws"
+        val skipDirectProbe = cellular && !wsUrl.isNullOrBlank()
 
         // Предполётная проверка узла — ДО лестницы TUN и мимо VPN.
         //
@@ -1379,13 +1388,17 @@ private var lastVlessWsAlt: String? = null
         budgetMs: Long
     ): String {
         val started = System.currentTimeMillis()
+        val hasAlt = altLink != null && !altUrl.isNullOrBlank() && altUrl != primaryUrl
         try {
-            val core = runLadder(gen, primaryLink, settings, budgetMs)
+            // Если есть резервный вход, не тратим время на полную диагностику
+            // первого отказа: её вердикт всё равно не финальный, а на соте
+            // проба узла может стоить ещё 20 с до попытки резерва.
+            val core = runLadder(gen, primaryLink, settings, budgetMs, diagnose = !hasAlt)
             markActiveTransport(PROTOCOL_VLESS_WS, primaryUrl)
             return core
         } catch (t: Throwable) {
             if (t is SupersededException || t is CancellationException) throw t
-            if (altLink == null || altUrl.isNullOrBlank() || altUrl == primaryUrl) throw t
+            if (!hasAlt || altLink == null || altUrl.isNullOrBlank()) throw t
             Diag.warn(
                 "vpn",
                 "WS-фронт ${primaryLink.host}:${primaryLink.port} не поехал (${t.message}) — " +
@@ -1412,7 +1425,8 @@ private var lastVlessWsAlt: String? = null
         gen: Long,
         link: XrayTunnel.VlessLink,
         settings: AppSettings,
-        budgetMs: Long = TOTAL_BUDGET_MS
+        budgetMs: Long = TOTAL_BUDGET_MS,
+        diagnose: Boolean = true
     ): String {
         val started = System.currentTimeMillis()
         var lastError: Throwable? = null
@@ -1470,7 +1484,7 @@ private var lastVlessWsAlt: String? = null
         // Ни одна ступень не пропустила трафик. Прежде чем просто сказать «не
         // удалось», выясняем честную причину: есть ли интернет В ОБХОД VPN.
         // Разный ответ = разные действия (сменить транспорт против «сети нет»).
-        val verdict = diagnoseBlocking(link)
+        val verdict = if (diagnose) diagnoseBlocking(link) else null
         throw IllegalStateException(
             (lastError?.message ?: "Не удалось поднять туннель") +
                 (verdict?.let { ". $it" } ?: "")
@@ -2503,6 +2517,8 @@ private var lastVlessWsAlt: String? = null
             (lastExitIp ?: s.resumeExit)?.let { intent.putExtra(EXTRA_EXIT_IP, it) }
             link?.let { intent.putExtra(EXTRA_VLESS, it) }
             wsLink?.let { intent.putExtra(EXTRA_VLESS_WS, it) }
+            (s.resumeVlessWsAlt ?: lastVlessWsAlt)?.takeIf { it.isNotBlank() }
+                ?.let { intent.putExtra(EXTRA_VLESS_WS_ALT, it) }
             startForegroundCompat(getString(R.string.notif_connecting))
             requestConnect(intent, host, port, title, country, userInitiated = false)
             } finally {
@@ -2754,6 +2770,7 @@ private var lastVlessWsAlt: String? = null
     private fun startNetworkWatch() {
         if (netCallback != null) return
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        lastPreferredValidated = currentPreferredValidated()
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -2779,13 +2796,29 @@ private var lastVlessWsAlt: String? = null
                 if (transports.isEmpty()) return
                 val previous = lastTransports
                 lastTransports = transports
+                val validatedNow = currentPreferredValidated()
+                val wasValidated = lastPreferredValidated
+                lastPreferredValidated = validatedNow
                 val changed = previous != null && previous != transports
                 // Привязку ядра к живой сети обновляем на каждом колбэке (Android
                 // может сменить Wi-Fi на другой Wi-Fi с тем же транспортом), но
                 // DNS и выбранный API-хост сбрасываем только при реальной смене.
                 applyUnderlyingNetworks(resetCaches = previous == null || changed)
                 if (previous == null) return
-                if (!changed) return
+                if (!changed) {
+                    // Транспорт тот же, но сеть только что подтвердила выход в
+                    // интернет (LTE поднялся через несколько секунд после Wi-Fi).
+                    // Если подключение в этот момент ещё идёт или уже упало —
+                    // сразу повторяем, не ждём 20-секундный Kill-Switch-retry.
+                    if (!wasValidated && validatedNow) {
+                        val st = VpnState.state.value.status
+                        if (st == ConnStatus.CONNECTING || st == ConnStatus.FAILED) {
+                            Diag.info("vpn", "сеть подтвердила интернет — сразу повторяю подключение")
+                            retryOnNetworkValidated()
+                        }
+                    }
+                    return
+                }
                 Diag.warn(
                     "vpn",
                     "сеть сменилась: ${transportsLabel(previous)} → ${transportsLabel(transports)}"
@@ -2861,6 +2894,56 @@ private var lastVlessWsAlt: String? = null
             wifi -> setOf(NetworkCapabilities.TRANSPORT_WIFI)
             cell -> setOf(NetworkCapabilities.TRANSPORT_CELLULAR)
             else -> emptySet()
+        }
+    }
+
+    /**
+     * Подтвердила ли ОС выход в интернет у текущей предпочтительной сети
+     * (`NET_CAPABILITY_VALIDATED`). Сразу после Wi-Fi → LTE несколько секунд
+     * сотовая сеть бывает «есть, но ещё не работает»: подключение по ней
+     * гарантированно падает по таймаутам, а не по блокировке.
+     */
+    private fun currentPreferredValidated(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val target = currentPreferredTransports().firstOrNull() ?: return false
+        val networks = runCatching { cm.allNetworks }.getOrNull() ?: return false
+        for (network in networks) {
+            val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            if (!caps.hasTransport(target)) continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return true
+        }
+        return false
+    }
+
+    /** Ждём подтверждения сети (до [maxMs]); true — сеть готова. */
+    private suspend fun awaitPreferredValidated(maxMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + maxMs
+        while (System.currentTimeMillis() < deadline) {
+            if (currentPreferredValidated()) return true
+            delay(300)
+        }
+        return currentPreferredValidated()
+    }
+
+    /**
+     * Сеть только что подтвердила интернет. Если подключение ещё в процессе
+     * (могло начаться на «полусети») — перезапускаем его уже по живой сети;
+     * если оно уже упало — повторяем немедленно, не ожидая Kill-Switch-паузу.
+     */
+    private fun retryOnNetworkValidated() {
+        when (VpnState.state.value.status) {
+            ConnStatus.CONNECTING, ConnStatus.CONNECTED -> reconnectOnNetworkChange()
+            ConnStatus.FAILED -> {
+                if (!wantConnectedFlag) return
+                val intent = lastIntent ?: return
+                val host = lastHost ?: return
+                runCatching { retryJob?.cancel() }
+                retryJob = null
+                requestConnect(intent, host, lastPort, lastTitle, lastCountry, userInitiated = false)
+            }
+            else -> Unit
         }
     }
 
@@ -2990,11 +3073,27 @@ private var lastVlessWsAlt: String? = null
         val port = lastPort
         val title = lastTitle
         val country = lastCountry
-        scope.launch {
-            // Дребезг: при перескоке сетей колбэк приходит несколько раз подряд.
+        netChangeJob?.cancel()
+        netChangeJob = scope.launch {
+            // Дребезг: при переходе сетей колбэк приходит несколько раз подряд.
             delay(NET_SWITCH_DEBOUNCE_MS)
-            val now = VpnState.state.value.status
+            var now = VpnState.state.value.status
             if (now != ConnStatus.CONNECTED && now != ConnStatus.CONNECTING) return@launch
+            // На соте даём сети подняться и подтвердиться (LTE attach после Wi-Fi
+            // занимает секунды). Без ожидания первая же попытка уходит в мёртвую
+            // «полусеть», падает по таймаутам и человек ждёт Kill-Switch-повтор.
+            if (NetworkCapabilities.TRANSPORT_CELLULAR in currentPreferredTransports() &&
+                !currentPreferredValidated()
+            ) {
+                val validated = awaitPreferredValidated(6_000L)
+                Diag.info(
+                    "vpn",
+                    if (validated) "сота: сеть подтвердила интернет — продолжаю подключение"
+                    else "сота: сеть ещё не подтверждена — всё равно пробую"
+                )
+                now = VpnState.state.value.status
+                if (now != ConnStatus.CONNECTED && now != ConnStatus.CONNECTING) return@launch
+            }
 
             if (now == ConnStatus.CONNECTED) {
                 // На соте с доступным WS-резервом не проверяем и не оставляем
@@ -3003,10 +3102,12 @@ private var lastVlessWsAlt: String? = null
                 // Сразу собираем новый TUN и идём через WS-фронт (billing:2053).
                 val cellularNow =
                     NetworkCapabilities.TRANSPORT_CELLULAR in currentPreferredTransports()
-                val freshWs = runCatching { ServiceLocator.prefs.snapshot().resumeVlessWs }
-                    .getOrNull() ?: lastVlessWs
+                val snap = runCatching { ServiceLocator.prefs.snapshot() }.getOrNull()
+                val freshWs = snap?.resumeVlessWs?.takeIf { it.isNotBlank() } ?: lastVlessWs
+                val freshWsAlt = snap?.resumeVlessWsAlt?.takeIf { it.isNotBlank() } ?: lastVlessWsAlt
                 if (cellularNow && !freshWs.isNullOrBlank() &&
-                    (lastProtocol != PROTOCOL_VLESS_WS || lastVlessWs != freshWs)
+                    (lastProtocol != PROTOCOL_VLESS_WS || lastVlessWs != freshWs ||
+                        (!freshWsAlt.isNullOrBlank() && lastVlessWsAlt != freshWsAlt))
                 ) {
                     Diag.warn(
                         "vpn",
@@ -3016,6 +3117,7 @@ private var lastVlessWsAlt: String? = null
                         .putExtra(EXTRA_VLESS, freshWs)
                         .putExtra(EXTRA_PROTOCOL, PROTOCOL_VLESS_WS)
                         .putExtra(EXTRA_VLESS_WS, freshWs)
+                        .putExtra(EXTRA_VLESS_WS_ALT, freshWsAlt.orEmpty())
                     lastProtocol = PROTOCOL_VLESS_WS
                     lastVlessWs = freshWs
                     requestConnect(wsIntent, host, port, title, country, userInitiated = false)

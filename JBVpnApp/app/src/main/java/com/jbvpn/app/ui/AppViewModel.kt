@@ -1208,6 +1208,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     prefs.setResumeWs(freshWs)
                     Diag.info("ui", "WS-ссылка узла «${fresh.title}» обновлена с сервера")
                 }
+                val freshWsAlt = fresh?.vlessWsAlt?.takeIf { it.isNotBlank() }
+                if (fresh != null && freshWsAlt != null && freshWsAlt != settings.value.resumeVlessWsAlt) {
+                    prefs.setResumeWsAlt(freshWsAlt)
+                    Diag.info("ui", "WS-резерв узла «${fresh.title}» обновлён с сервера")
+                }
                 val freshLink = fresh?.let { linkFor(it, proto) ?: it.vless }?.takeIf { it.isNotBlank() }
                 if (fresh != null && freshLink != null && freshLink != settings.value.resumeVless) {
                     prefs.setResume(fresh.ipAddress, fresh.port ?: 443, freshLink)
