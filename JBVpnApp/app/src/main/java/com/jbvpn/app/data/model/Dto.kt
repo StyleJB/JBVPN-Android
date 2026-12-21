@@ -82,10 +82,7 @@ data class TariffDto(
 data class ProfileDto(
     val email: String,
     val tariff: TariffDto? = null,
-    val balance: Double = 0.0,
-    val referralBalance: Double = 0.0,
-    val referralCode: String? = null,
-    val referralLink: String? = null
+    val balance: Double = 0.0
 )
 
 /* ================= Модели боевого App API ================= */
@@ -276,8 +273,6 @@ data class AppConfig(
     val servers: List<ServerInfo>,
     val pricing: Pricing?,
     val hasKey: Boolean,
-    val jb: Int,
-    val partnerCode: String?,
     val devices: DevicesInfo?,
     /** Персональные L2TP/IPsec-параметры (сервер/логин/пароль/PSK) для builtin-узла. */
     val conn: L2tpConn? = null
@@ -512,8 +507,6 @@ object Json {
         servers = servers(obj.optJSONArray("servers")),
         pricing = pricing(obj.optJSONObject("pricing")),
         hasKey = obj.optBoolean("has_key", false),
-        jb = obj.optInt("jb", 0),
-        partnerCode = if (obj.isNull("partner_code")) null else obj.optString("partner_code", null),
         devices = obj.optJSONObject("devices")?.let { devices(it) },
         conn = l2tpConn(obj.optJSONObject("conn"))
     )
@@ -586,14 +579,10 @@ object Maps {
         } else {
             TariffDto(name = "Нет активной подписки", daysLeft = 0, active = false)
         }
-        val code = cfg.partnerCode
         return ProfileDto(
             email = cfg.account?.email ?: fallbackEmail.orEmpty(),
             tariff = tariff,
-            balance = 0.0,                 // в боевом API баланса в рублях нет
-            referralBalance = cfg.jb.toDouble(), // JB — внутренние баллы партнёрки
-            referralCode = code,
-            referralLink = code?.let { "https://jbvpn.art/?ref=$it" }
+            balance = 0.0                 // в боевом API баланса в рублях нет
         )
     }
 

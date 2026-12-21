@@ -359,13 +359,13 @@ fun HomeScreen(
 
         Spacer(Modifier.height(16.dp))
 
-        /* --- Тест соединения: пинг/скорость через сам туннель --- */
+        /* --- Тест скорости: пинг/скорость через сам туннель --- */
         SectionTitle("Качество соединения")
         NeonCard(modifier = Modifier.clickable { onOpenSpeedTest() }) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        "Тест соединения",
+                        "Тест скорости",
                         color = JBTextPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Medium

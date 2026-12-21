@@ -80,7 +80,7 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun register(email: String, password: String, referral: String?) {
+    fun register(email: String, password: String) {
         if (email.isBlank() || password.length < 8) {
             _error.value = "E-mail обязателен, пароль — минимум 8 символов"
             return
@@ -88,7 +88,7 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _loading.value = true
             _error.value = null
-            repo.register(email, password, referral)
+            repo.register(email, password)
                 .onSuccess { out ->
                     _email.value = repo.email ?: email.trim().lowercase()
                     if (out.needVerify) {

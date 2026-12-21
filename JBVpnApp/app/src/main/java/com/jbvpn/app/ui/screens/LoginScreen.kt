@@ -177,7 +177,6 @@ private fun CredentialsBlock(
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var password2 by remember { mutableStateOf("") }
-    var referral by remember { mutableStateOf("") }
     var mismatch by remember { mutableStateOf(false) }
 
     Text(
@@ -257,18 +256,6 @@ private fun CredentialsBlock(
             Text("Пароли не совпадают", color = JBRed, fontSize = 12.sp)
         }
 
-        Spacer(Modifier.height(12.dp))
-        OutlinedTextField(
-            value = referral,
-            onValueChange = { referral = it },
-            label = { Text("Код приглашения (необязательно)") },
-            supportingText = { Text("Можно оставить пустым", fontSize = 11.sp) },
-            leadingIcon = { Icon(JbIcons.PersonAdd, contentDescription = null) },
-            singleLine = true,
-            colors = fieldColors(),
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth()
-        )
     }
 
     if (error != null) {
@@ -289,7 +276,7 @@ private fun CredentialsBlock(
             if (password != password2) {
                 mismatch = true
             } else {
-                vm.register(email, password, referral.ifBlank { null })
+                vm.register(email, password)
             }
         } else {
             vm.login(email, password)

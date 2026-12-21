@@ -140,7 +140,7 @@ class MainActivity : ComponentActivity() {
                 Scaffold(
                     containerColor = JBBg,
                     bottomBar = {
-                        if (route in setOf(ROUTE_HOME, ROUTE_SERVERS, ROUTE_SETTINGS, ROUTE_PROFILE)) {
+                        if (route in setOf(ROUTE_HOME, ROUTE_SERVERS, ROUTE_SPEED, ROUTE_SETTINGS, ROUTE_PROFILE)) {
                             JbBottomBar(current = route, nav = nav)
                         }
                     }
@@ -194,7 +194,7 @@ class MainActivity : ComponentActivity() {
                                 DiagnosticsScreen(vm = appVm, onBack = { nav.popBackStack() })
                             }
                             composable(ROUTE_SPEED) {
-                                SpeedTestScreen(vm = appVm, onBack = { nav.popBackStack() })
+                                SpeedTestScreen(vm = appVm)
                             }
                             composable(ROUTE_PROFILE) {
                                 ProfileScreen(
@@ -259,6 +259,7 @@ private fun JbBottomBar(current: String?, nav: NavHostController) {
     val items = listOf(
         BottomItem(ROUTE_HOME, "Главная", Icons.Filled.Home),
         BottomItem(ROUTE_SERVERS, "Серверы", JbIcons.Public),
+        BottomItem(ROUTE_SPEED, "Тест скорости", JbIcons.Speed),
         BottomItem(ROUTE_SETTINGS, "Настройки", JbIcons.Tune),
         BottomItem(ROUTE_PROFILE, "Кабинет", Icons.Filled.Person)
     )
@@ -281,7 +282,7 @@ private fun JbBottomBar(current: String?, nav: NavHostController) {
                         }
                     },
                     icon = { Icon(item.icon, contentDescription = item.label) },
-                    label = { Text(item.label, fontSize = 11.sp) },
+                    label = { Text(item.label, fontSize = 9.sp, maxLines = 1, softWrap = false) },
                     colors = NavigationBarItemDefaults.colors(
                         selectedIconColor = JBViolet,
                         selectedTextColor = JBTextPrimary,

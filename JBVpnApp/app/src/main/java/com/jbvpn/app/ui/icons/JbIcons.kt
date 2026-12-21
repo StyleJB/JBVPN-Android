@@ -96,6 +96,12 @@ object JbIcons {
         ))
     }
 
+    val Speed: ImageVector by lazy {
+        icon("Speed", listOf(
+            VectorPath("""M20.38 8.57l-1.23 1.85a8 8 0 0 1-.22 7.58H5.07A8 8 0 0 1 15.58 6.85l1.85-1.23A10 10 0 0 0 3.35 19a2 2 0 0 0 1.72 1h13.85a2 2 0 0 0 1.74-1 10 10 0 0 0-.27-10.44zm-9.79 6.84a2 2 0 0 0 2.83 0l5.66-8.49-8.49 5.66a2 2 0 0 0 0 2.83z""", PathFillType.NonZero),
+        ))
+    }
+
     val Shield: ImageVector by lazy {
         icon("Shield", listOf(
             VectorPath("""M12 1 3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z""", PathFillType.NonZero),

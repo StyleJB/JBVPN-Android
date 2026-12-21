@@ -1,8 +1,5 @@
 package com.jbvpn.app.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -59,7 +56,7 @@ import com.jbvpn.app.ui.theme.JBTextSecondary
 import com.jbvpn.app.ui.theme.JBViolet
 
 /**
- * Личный кабинет: подписка, устройства (персональные .ovpn-профили), реферальная программа.
+ * Личный кабинет: подписка, устройства (персональные .ovpn-профили), безопасность.
  * Данные — из боевого /app/v1, аккаунт общий с веб-кабинетом и Telegram-ботом.
  */
 @Composable
@@ -271,36 +268,6 @@ fun ProfileScreen(
 
         Spacer(Modifier.height(16.dp))
 
-        /* --- Реферальная программа --- */
-        val code = profile?.referralCode
-        if (!code.isNullOrBlank()) {
-            SectionTitle("Приглашайте друзей")
-            NeonCard {
-                Text(
-                    "Ваш реферальный код",
-                    color = JBTextSecondary,
-                    fontSize = 12.sp
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(code, color = JBTextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { copy(context, code) }) {
-                        Icon(JbIcons.ContentCopy, contentDescription = null, tint = JBPink, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Код", color = JBPink, fontSize = 13.sp)
-                    }
-                    val link = profile?.referralLink
-                    if (!link.isNullOrBlank()) {
-                        TextButton(onClick = { copy(context, link) }) {
-                            Text("Ссылка", color = JBViolet, fontSize = 13.sp)
-                        }
-                    }
-                }
-            }
-            Spacer(Modifier.height(16.dp))
-        }
-
         /* --- Безопасность --- */
         SectionTitle("Безопасность")
         Row(
@@ -462,10 +429,4 @@ private fun DeviceCard(
             }
         }
     }
-}
-
-private fun copy(context: Context, text: String) {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    cm.setPrimaryClip(ClipData.newPlainText("JB VPN", text))
-    Toast.makeText(context, "Скопировано", Toast.LENGTH_SHORT).show()
 }

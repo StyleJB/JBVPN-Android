@@ -28,13 +28,12 @@ class AuthRepository(
             }
         }
 
-    suspend fun register(email: String, password: String, ref: String?): Result<RegisterOutcome> =
+    suspend fun register(email: String, password: String): Result<RegisterOutcome> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val out = api.register(
                     email.trim().lowercase(),
-                    password,
-                    ref?.trim().orEmpty()
+                    password
                 )
                 secure.email = out.account?.email ?: email.trim().lowercase()
                 out

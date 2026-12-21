@@ -72,7 +72,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * «Тест соединения»: единый визуальный дашборд вместо четырёх разрозненных карточек.
+ * «Тест скорости»: единый визуальный дашборд вместо четырёх разрозненных карточек.
  *
  * В одном блоке:
  *  - статус туннеля и выбранный узел (пульсирующий индикатор);
@@ -86,7 +86,7 @@ import kotlin.math.sin
  * здесь и в главном экране показываются честные единицы latency, а не время TLS-пробы.
  */
 @Composable
-fun SpeedTestScreen(vm: AppViewModel, onBack: () -> Unit) {
+fun SpeedTestScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     val state by vm.vpnState.collectAsState()
     val speed by vm.speed.collectAsState()
     val connected = state.status == ConnStatus.CONNECTED
@@ -120,18 +120,21 @@ fun SpeedTestScreen(vm: AppViewModel, onBack: () -> Unit) {
     ) {
         Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
+            val back = onBack
+            if (back != null) {
+                Text(
+                    "Назад",
+                    color = JBViolet,
+                    fontSize = 14.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { back() }
+                        .padding(vertical = 6.dp, horizontal = 4.dp)
+                )
+                Spacer(Modifier.weight(1f))
+            }
             Text(
-                "Назад",
-                color = JBViolet,
-                fontSize = 14.sp,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { onBack() }
-                    .padding(vertical = 6.dp, horizontal = 4.dp)
-            )
-            Spacer(Modifier.weight(1f))
-            Text(
-                "Тест соединения",
+                "Тест скорости",
                 color = JBTextPrimary,
                 fontSize = 22.sp,
                 fontWeight = FontWeight.Bold
@@ -139,7 +142,7 @@ fun SpeedTestScreen(vm: AppViewModel, onBack: () -> Unit) {
         }
         Spacer(Modifier.height(16.dp))
 
-        SectionTitle("Проверка соединения")
+        SectionTitle("Проверка скорости")
         NeonCard {
             /* ---------- Шапка: статус туннеля + узел ---------- */
             Row(verticalAlignment = Alignment.CenterVertically) {

@@ -386,10 +386,10 @@ class AppApi(private val store: SecureStore) {
 
     /* ---------------- авторизация ---------------- */
 
-    suspend fun register(email: String, password: String, ref: String = ""): RegisterOutcome {
+    suspend fun register(email: String, password: String): RegisterOutcome {
         val o = post(
             "/register",
-            JSONObject().put("email", email).put("password", password).put("ref", ref)
+            JSONObject().put("email", email).put("password", password)
         )
         val need = o.optBoolean("need_verify", false)
         val session = if (!need) {

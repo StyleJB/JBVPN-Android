@@ -238,7 +238,7 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Тест соединения", color = JBTextPrimary, fontSize = 15.sp)
+                    Text("Тест скорости", color = JBTextPrimary, fontSize = 15.sp)
                     Text(
                         "Пинг, потери, джиттер и скорость через туннель",
                         color = JBTextSecondary,
