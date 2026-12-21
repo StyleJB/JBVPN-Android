@@ -42,6 +42,9 @@ object VpnController {
             // Второй IP того же WS-фронта: если основной адрес заблокирован,
             // сервис пробует резерв, не меняя Host/SNI/ключ.
             .putExtra(JbVpnService.EXTRA_VLESS_WS_ALT, server.vlessWsAlt ?: "")
+            // Hysteria 2 того же узла: автоматический fallback, если Reality/WS
+            // не поднимаются (UDP 8443, самый быстрый первый ответ по замерам).
+            .putExtra(JbVpnService.EXTRA_HYSTERIA, server.hysteria ?: "")
             // Reality-ссылка узла — всегда, даже когда подключаемся через WS:
             // иначе сторож не сможет вернуться с WS на Reality, если релей перестал везти.
             .putExtra(JbVpnService.EXTRA_VLESS_REALITY, server.vless ?: "")

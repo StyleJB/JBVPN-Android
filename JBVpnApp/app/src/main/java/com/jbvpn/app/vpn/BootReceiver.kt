@@ -53,6 +53,7 @@ class BootReceiver : BroadcastReceiver() {
                                 JbVpnService.EXTRA_VLESS_WS_ALT,
                                 settings.resumeVlessWsAlt ?: ""
                             )
+                            .putExtra(JbVpnService.EXTRA_HYSTERIA, settings.resumeHysteria ?: "")
                             // Транспорт последней сессии, а не «текущий из настроек»:
                             // после WS-переключения именно он и работал.
                             .putExtra(

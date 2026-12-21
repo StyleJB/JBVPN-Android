@@ -55,6 +55,8 @@ data class AppSettings(
     val resumeVlessWs: String? = null,
     /** Резервный адрес того же WS-фронта (второй IP, Host/SNI не меняются). */
     val resumeVlessWsAlt: String? = null,
+    /** Резервная Hysteria 2-ссылка того же узла: автоматический fallback, если Reality/WS не поднялись. */
+    val resumeHysteria: String? = null,
     /** Название/страна/транспорт последнего узла — чтобы после выгрузки процесса
      *  сторож поднял туннель с теми же подписями, а не «безымянный сервер». */
     val resumeTitle: String? = null,
@@ -134,6 +136,7 @@ class PrefsStore(private val context: Context) {
             resumeVless = p[K_RESUME_VLESS],
             resumeVlessWs = p[K_RESUME_WS],
             resumeVlessWsAlt = p[K_RESUME_WS_ALT],
+            resumeHysteria = p[K_RESUME_HYSTERIA],
             resumeTitle = p[K_RESUME_TITLE],
             resumeCountry = p[K_RESUME_COUNTRY],
             resumeProtocol = p[K_RESUME_PROTO],
@@ -223,6 +226,11 @@ class PrefsStore(private val context: Context) {
         if (vless.isNullOrBlank()) it.remove(K_RESUME_WS_ALT) else it[K_RESUME_WS_ALT] = vless
     }
 
+    /** Hysteria 2-ссылка того же узла — автоматический fallback после Reality/WS. */
+    suspend fun setResumeHysteria(link: String?) = edit {
+        if (link.isNullOrBlank()) it.remove(K_RESUME_HYSTERIA) else it[K_RESUME_HYSTERIA] = link
+    }
+
     /** Ожидаемый выход узла — чтобы сверка выхода жила и после выгрузки процесса. */
     suspend fun setResumeExit(exitIp: String?) = edit {
         if (exitIp.isNullOrBlank()) it.remove(K_RESUME_EXIT) else it[K_RESUME_EXIT] = exitIp
@@ -259,6 +267,7 @@ class PrefsStore(private val context: Context) {
         val K_RESUME_VLESS = stringPreferencesKey("resume_vless")
         val K_RESUME_WS = stringPreferencesKey("resume_vless_ws")
         val K_RESUME_WS_ALT = stringPreferencesKey("resume_vless_ws_alt")
+        val K_RESUME_HYSTERIA = stringPreferencesKey("resume_hysteria")
         val K_RESUME_TITLE = stringPreferencesKey("resume_title")
         val K_RESUME_COUNTRY = stringPreferencesKey("resume_country")
         val K_RESUME_PROTO = stringPreferencesKey("resume_protocol")

@@ -1011,9 +1011,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * VpnState.protocol всегда лежит honest-транспорт: по нему принимает решения
      * авто-перебор (см. [tryTransportFailover]).
      */
-    private fun transportFor(protocol: String?): String =
-        if (protocol == AppSettings.PROTO_OPENVPN) JbVpnService.PROTOCOL_OPENVPN
-        else JbVpnService.PROTOCOL_VLESS
+    private fun transportFor(protocol: String?): String = when (protocol) {
+        AppSettings.PROTO_OPENVPN -> JbVpnService.PROTOCOL_OPENVPN
+        AppSettings.PROTO_HYSTERIA -> JbVpnService.PROTOCOL_HYSTERIA
+        else -> JbVpnService.PROTOCOL_VLESS
+    }
 
     /**
      * Ссылка выбранного протокола для узла: Hysteria 2, если пользователь её
@@ -1212,6 +1214,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (fresh != null && freshWsAlt != null && freshWsAlt != settings.value.resumeVlessWsAlt) {
                     prefs.setResumeWsAlt(freshWsAlt)
                     Diag.info("ui", "WS-резерв узла «${fresh.title}» обновлён с сервера")
+                }
+                val freshHy = fresh?.hysteria?.takeIf { it.isNotBlank() }
+                if (fresh != null && freshHy != null && freshHy != settings.value.resumeHysteria) {
+                    prefs.setResumeHysteria(freshHy)
                 }
                 val freshLink = fresh?.let { linkFor(it, proto) ?: it.vless }?.takeIf { it.isNotBlank() }
                 if (fresh != null && freshLink != null && freshLink != settings.value.resumeVless) {

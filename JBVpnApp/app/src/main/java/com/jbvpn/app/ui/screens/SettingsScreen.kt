@@ -96,7 +96,7 @@ fun SettingsScreen(
             ProtocolRow(
                 key = AppSettings.PROTO_VLESS,
                 title = "VLESS / Reality",
-                subtitle = "Основной протокол — ядро Xray в приложении",
+                subtitle = "Основной; при сбое — Hysteria 2, затем WS+TLS",
                 current = settings.protocol,
                 onSelect = vm::setProtocol
             )
