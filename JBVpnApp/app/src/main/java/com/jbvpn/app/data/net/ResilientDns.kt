@@ -24,15 +24,21 @@ import java.util.concurrent.TimeUnit
  * одного молчащего резолвера теряет вход, подписку и список узлов.
  *
  * Порядок попыток:
- *  1. системный резолвер (штатный путь, уважает private DNS/VPN-профили);
- *  2. публичные DNS по UDP напрямую мимо туннеля (1.1.1.1, 8.8.8.8, 77.88.8.8,
+ *  1. для доменов кабинета — заранее проверенные адреса из [FIXED]: это
+ *     убирает зависимость от DNS оператора полностью и не тратит секунды на
+ *     молчащий резолвер. Разные IP разнесены по разным именам ([AppApi.HOSTS]),
+ *     а параллельный опрос хостов сам выбирает живой вход;
+ *  2. системный резолвер (штатный путь, уважает private DNS/VPN-профили);
+ *  3. публичные DNS по UDP напрямую мимо туннеля (1.1.1.1, 8.8.8.8, 77.88.8.8,
  *     9.9.9.9) — это обходит и подмену DNS, и «пустой ответ»;
- *  3. адреса, известные заранее ([KNOWN]) — последняя линия, когда DNS не
- *     отвечает вообще. Для jbvpn.ru в списке два входа: NL-фронт и сам биллинг,
- *     поэтому блокировка одного IP не отрезает приложение от аккаунта.
+ *  4. адреса, известные заранее ([FALLBACK_KNOWN]) — последняя линия, когда DNS
+ *     не отвечает вообще.
  *
- * Найденное кэшируется на 10 минут: после смены сети первый же запрос платит
- * одну попытку, остальные идут из кэша.
+ * IPv4-адреса всегда идут раньше IPv6: на мобильных сетях IPv6-маршрут часто
+ * объявлен, но не работает, а OkHttp перебирает адреса по порядку.
+ *
+ * Найденное (кроме [FIXED]) кэшируется на 10 минут: после смены сети первый же
+ * запрос платит одну попытку, остальные идут из кэша.
  */
 object ResilientDns : Dns {
 
@@ -42,12 +48,9 @@ object ResilientDns : Dns {
 
     private const val TTL_MS = 10 * 60 * 1000L
     private const val SYSTEM_TIMEOUT_MS = 3_000L
-    private const val UDP_TIMEOUT_MS = 2_500
+    private const val UDP_TIMEOUT_MS = 2_200
 
     private class Cached(val addrs: List<InetAddress>, val at: Long)
-
-    /** Домены, для которых известный IP важнее системного DNS. */
-    private val PREFER_KNOWN = setOf("billing.jbvpn.ru")
 
     private val cache = ConcurrentHashMap<String, Cached>()
 
@@ -59,40 +62,61 @@ object ResilientDns : Dns {
     private val SERVERS = listOf("1.1.1.1", "8.8.8.8", "77.88.8.8", "9.9.9.9")
 
     /**
-     * Адреса наших домов, известные заранее.
+     * Жёсткая привязка доменов кабинета к проверенным IP.
      *
-     * 179.254.95.117 — NL-фронт (jbvpn.art / jbvpn.ru / lk.*), он же проксирует
-     * запросы на биллинг по WireGuard. 191.223.137.131 — сам биллинг: он отдаёт
-     * тот же /app/v1 и имеет валидный сертификат на jbvpn.ru.
+     * Каждая строка — отдельный физический вход. Все имена отдают один и тот же
+     * /app/v1 на биллинге, а TLS-сертификат каждого имени валиден на его IP.
+     * Так оператор не может убрать кабинет блокировкой DNS или одного IP:
+     * AppApi опрашивает все входы параллельно и берёт первый ответивший.
+     *
+     *  - billing.jbvpn.ru  → 85.198.69.11    (billing, RU Beget; порт 2053/443)
+     *  - jbvpn.ru          → 179.254.95.117  (s1 NL)
+     *  - lk.jbvpn.ru       → 201.58.140.242  (standby)
+     *  - www.jbvpn.ru      → 191.223.137.131 (relay)
+     *  - jbvpn.art         → 62.217.177.27   (art edge)
+     *  - jbvpn.online      → 185.225.34.141  (online edge)
+     *
+     * При смене IP входа обновлять этот словарь и пины в AppApi.
      */
-    private val KNOWN: Map<String, List<String>> = mapOf(
-        "jbvpn.art" to listOf("179.254.95.117"),
-        "www.jbvpn.art" to listOf("179.254.95.117"),
-        // Независимые входы на отдельных IP.
+    private val FIXED: Map<String, List<String>> = mapOf(
+        "billing.jbvpn.ru" to listOf("85.198.69.11"),
+        "jbvpn.ru" to listOf("179.254.95.117"),
+        "lk.jbvpn.ru" to listOf("201.58.140.242"),
+        "www.jbvpn.ru" to listOf("191.223.137.131"),
+        "jbvpn.art" to listOf("62.217.177.27"),
+        "jbvpn.online" to listOf("185.225.34.141")
+    )
+
+    /**
+     * Адреса наших доменов, известные заранее (последняя линия, если системный
+     * и публичный DNS не ответили). Для FIXED-хостов сюда не попадаем — они
+     * разрешаются мгновенно выше.
+     */
+    private val FALLBACK_KNOWN: Map<String, List<String>> = mapOf(
+        "jbvpn.art" to listOf("62.217.177.27", "179.254.95.117", "85.198.69.11", "201.58.140.242"),
+        "www.jbvpn.art" to listOf("62.217.177.27", "85.198.69.11", "201.58.140.242"),
         "jbvpn.online" to listOf("185.225.34.141"),
         "www.jbvpn.online" to listOf("185.225.34.141"),
         "art.jbvpn.ru" to listOf("62.217.177.27"),
-        "jbvpn.ru" to listOf("191.223.137.131", "179.254.95.117"),
-        "www.jbvpn.ru" to listOf("191.223.137.131", "179.254.95.117"),
-        "lk.jbvpn.ru" to listOf("191.223.137.131", "179.254.95.117"),
+        "art.jbvpn.online" to listOf("62.217.177.27"),
+        "jbvpn.ru" to listOf("179.254.95.117", "185.225.34.141", "85.198.69.11", "201.58.140.242", "191.223.137.131"),
+        "www.jbvpn.ru" to listOf("179.254.95.117", "185.225.34.141", "85.198.69.11", "201.58.140.242", "191.223.137.131"),
+        "lk.jbvpn.ru" to listOf("179.254.95.117", "185.225.34.141", "85.198.69.11", "201.58.140.242", "191.223.137.131"),
         "lk.jbvpn.art" to listOf("179.254.95.117"),
-        // Прямой вход на биллинг: сначала основной фронт RU (85.198.69.11),
-        // затем резервный (201.58.140.242) и старый (191.223.137.131). Один
-        // IP/порт может резаться оператором — остальные остаются.
         "billing.jbvpn.ru" to listOf("85.198.69.11", "201.58.140.242", "191.223.137.131")
     )
 
+    private fun literal(ip: String): InetAddress? =
+        runCatching { InetAddress.getByName(ip) }.getOrNull()
+
+    private fun ipv4First(addrs: List<InetAddress>): List<InetAddress> =
+        addrs.sortedBy { if (it is java.net.Inet4Address) 0 else 1 }
+
     override fun lookup(hostname: String): List<InetAddress> {
-        // billing.jbvpn.ru: не доверяем кэшу системы/оператора. После переезда
-        // фронта 77.88.8.8 ещё час отдаёт старый IP, и приложение стучится в
-        // заблокированный адрес. Здесь всегда сначала новый фронт, затем старый.
-        if (hostname in PREFER_KNOWN) {
-            KNOWN[hostname]?.let { ips ->
-                val addrs = ips.mapNotNull { ip ->
-                    runCatching { InetAddress.getByName(ip) }.getOrNull()
-                }
-                if (addrs.isNotEmpty()) return remember(hostname, addrs)
-            }
+        val fixed = FIXED[hostname]
+        if (fixed != null) {
+            val addrs = fixed.mapNotNull(::literal)
+            if (addrs.isNotEmpty()) return remember(hostname, addrs)
         }
         // Уже разрешённый адрес живёт 10 минут: не дёргаем DNS на каждый запрос.
         cache[hostname]?.let {
@@ -100,23 +124,21 @@ object ResilientDns : Dns {
         }
 
         val system = systemLookup(hostname)
-        if (system != null) return remember(hostname, system)
+        if (system != null) return remember(hostname, ipv4First(system))
 
         // Системный DNS молчит. Дальше — публичные резолверы по UDP.
         for (server in SERVERS) {
             val addrs = udpLookup(hostname, server)
             if (addrs != null) {
                 Diag.warn("dns", "$hostname разрешён через $server (системный DNS не ответил)")
-                return remember(hostname, addrs)
+                return remember(hostname, ipv4First(addrs))
             }
         }
 
         // Последняя линия: известные адреса наших домов.
-        val known = KNOWN[hostname]
+        val known = FALLBACK_KNOWN[hostname]
         if (known != null) {
-            val addrs = known.mapNotNull { ip ->
-                runCatching { InetAddress.getByName(ip) }.getOrNull()
-            }.filterIsInstance<InetAddress>()
+            val addrs = known.mapNotNull(::literal)
             if (addrs.isNotEmpty()) {
                 Diag.warn(
                     "dns",

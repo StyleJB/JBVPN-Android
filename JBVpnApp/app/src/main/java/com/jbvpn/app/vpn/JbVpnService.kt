@@ -543,7 +543,11 @@ private var lastVlessWsAlt: String? = null
         // выгрузки сторож поднимает туннель именно этот, а не «какой-нибудь».
         // Резервная ссылка узла: сохраняем отдельно от основной, иначе сторожу
         // нечем заменить заблокированный Reality — он будет повторять его вечно.
-        intent.getStringExtra(EXTRA_VLESS_WS)?.takeIf { it.isNotBlank() }?.let { ws ->
+        // Резервная ссылка узла. Если UI прислал пустое поле (у выбранного узла
+        // нет WS-ссылки), НЕ оставляем старую от прежней локации — иначе после
+        // смены сервера можно уйти в WS-путь чужого узла.
+        if (intent.hasExtra(EXTRA_VLESS_WS)) {
+            val ws = intent.getStringExtra(EXTRA_VLESS_WS)?.takeIf { it.isNotBlank() }
             lastVlessWs = ws
             scope.launch { runCatching { ServiceLocator.prefs.setResumeWs(ws) } }
         }
@@ -959,16 +963,20 @@ private var lastVlessWsAlt: String? = null
 
         // Собираем цепочку транспортов ОДНОГО узла.
         // Замеры 21.12.2026 (5 узлов x Reality/WS/Hysteria2): быстрее всего
-        // отвечает и отдаёт Hysteria 2 (UDP 8443), затем Reality, WS+TLS — самый
-        // тяжёлый по рукопожатию. Поэтому по умолчанию:
-        //   Reality -> Hysteria 2 -> WS+TLS;
-        // на сотовой сети оставляем проверенный WS-first (1.6.72–1.6.73):
-        //   WS+TLS -> Reality -> Hysteria 2;
-        // при ручном выборе Hysteria 2:
-        //   Hysteria 2 -> Reality -> WS+TLS.
+        // отвечает Hysteria 2 (UDP 8443), затем Reality, WS+TLS — самый тяжёлый
+        // по рукопожатию. Поэтому:
+        //   Wi-Fi:  Reality -> Hysteria 2 -> WS+TLS (ручной Hysteria — первой);
+        //   сотовая: ВСЕГДА WS+TLS -> Reality -> Hysteria 2, даже если на Wi-Fi
+        //            работала Hysteria 2 или она выбрана вручную. UDP 8443 на
+        //            мобильных сетях РФ часто режется, и раньше приложение
+        //            тратило на неё весь бюджет, прежде чем дойти до WS.
+        // Ссылки берём из intent, затем из свежих prefs (AppViewModel обновляет
+        // их при refresh), затем из последних полей сервиса.
         val wsCandidates = listOfNotNull(
             intent.getStringExtra(EXTRA_VLESS_WS)?.takeIf { it.isNotBlank() },
             intent.getStringExtra(EXTRA_VLESS_WS_ALT)?.takeIf { it.isNotBlank() },
+            settings.resumeVlessWs?.takeIf { it.isNotBlank() },
+            settings.resumeVlessWsAlt?.takeIf { it.isNotBlank() },
             lastVlessWs,
             lastVlessWsAlt
         ).filter { it.isNotBlank() }.distinct()
@@ -977,6 +985,7 @@ private var lastVlessWsAlt: String? = null
 
         val hysteriaUrl = listOfNotNull(
             intent.getStringExtra(EXTRA_HYSTERIA)?.takeIf { it.isNotBlank() },
+            settings.resumeHysteria?.takeIf { it.isNotBlank() },
             lastHysteriaUrl
         ).firstOrNull { it.isNotBlank() && it != url }
         val hysteriaLink = hysteriaUrl?.let { runCatching { XrayTunnel.parse(it) }.getOrNull() }
@@ -991,6 +1000,7 @@ private var lastVlessWsAlt: String? = null
             isPrimaryReality -> url
             else -> listOfNotNull(
                 intent.getStringExtra(EXTRA_VLESS_REALITY)?.takeIf { it.isNotBlank() },
+                settings.resumeVless?.takeIf { it.contains("security=reality") },
                 lastVlessReality
             ).firstOrNull { it.isNotBlank() && it != url }
         }
@@ -1063,19 +1073,25 @@ private var lastVlessWsAlt: String? = null
             if (candidates.any { it.protocol == protocol || it.url == u }) return
             candidates.add(TransportCandidate(u, l, protocol, label))
         }
-        when {
+        if (cellular && primaryWsUsable != null) {
+            // Сотовая сеть: WS+TLS первым при любом исходном транспорте,
+            // затем Reality и только потом UDP Hysteria 2.
+            addCandidate(primaryWsUsable, primaryWsLink, PROTOCOL_VLESS_WS, "WS+TLS")
+            if (isPrimaryReality) {
+                addCandidate(url, link, PROTOCOL_VLESS, "VLESS/Reality")
+            } else {
+                addCandidate(realityUsableUrl, realityLink, PROTOCOL_VLESS, "VLESS/Reality")
+            }
+            if (isPrimaryHysteria) {
+                addCandidate(url, link, PROTOCOL_HYSTERIA, "Hysteria 2")
+            } else {
+                addCandidate(hysteriaUsableUrl, hysteriaLink, PROTOCOL_HYSTERIA, "Hysteria 2")
+            }
+        } else when {
             isPrimaryReality -> {
-                if (cellular && primaryWsUsable != null) {
-                    // Сота: WS первым (проверенный вход на мобильных сетях РФ),
-                    // дальше Reality и Hysteria 2.
-                    addCandidate(primaryWsUsable, primaryWsLink, PROTOCOL_VLESS_WS, "WS+TLS")
-                    addCandidate(url, link, PROTOCOL_VLESS, "VLESS/Reality")
-                    addCandidate(hysteriaUsableUrl, hysteriaLink, PROTOCOL_HYSTERIA, "Hysteria 2")
-                } else {
-                    addCandidate(url, link, PROTOCOL_VLESS, "VLESS/Reality")
-                    addCandidate(hysteriaUsableUrl, hysteriaLink, PROTOCOL_HYSTERIA, "Hysteria 2")
-                    addCandidate(primaryWsUsable, primaryWsLink, PROTOCOL_VLESS_WS, "WS+TLS")
-                }
+                addCandidate(url, link, PROTOCOL_VLESS, "VLESS/Reality")
+                addCandidate(hysteriaUsableUrl, hysteriaLink, PROTOCOL_HYSTERIA, "Hysteria 2")
+                addCandidate(primaryWsUsable, primaryWsLink, PROTOCOL_VLESS_WS, "WS+TLS")
             }
             isPrimaryHysteria -> {
                 addCandidate(url, link, PROTOCOL_HYSTERIA, "Hysteria 2")
@@ -1098,6 +1114,14 @@ private var lastVlessWsAlt: String? = null
         }
 
         val budget = if (cellular) CELLULAR_LADDER_BUDGET_MS else TOTAL_BUDGET_MS
+        // На соте делим общий бюджет между кандидатами: раньше каждый получал
+        // полные 60 с, и при заблокированном UDP цепочка Hysteria→Reality→WS
+        // могла длиться минуты. Теперь 3 кандидата × 20 с (WS первым).
+        val candidateBudget = if (cellular && candidates.size > 1) {
+            (budget / candidates.size).coerceAtLeast(MIN_LADDER_BUDGET_MS)
+        } else {
+            budget
+        }
 
         var activeLink = link
         val core = try {
@@ -1108,7 +1132,7 @@ private var lastVlessWsAlt: String? = null
                 val isLast = idx == candidates.lastIndex
                 try {
                     result = tryTransportCandidate(
-                        gen, cand, settings, budget, isLast,
+                        gen, cand, settings, candidateBudget, isLast,
                         primaryWsUrl, primaryWsLink, primaryWsAltUrl, primaryWsAltLink, wsAltUrl
                     )
                     activeLink = cand.link
@@ -1335,12 +1359,7 @@ private var lastVlessWsAlt: String? = null
         applyAppFilter(builder, settings)
         applyRoutes(builder, settings)
 
-        val descriptor = try {
-            builder.establish()
-        } catch (t: Throwable) {
-            Diag.error("tun", "establish() для OpenVPN упал", t)
-            null
-        } ?: return null
+        val descriptor = establishTunWithRetry("OpenVPN", builder) ?: return null
 
         // Дескриптором владеет сервис: закрываем его в teardown/fail, а ядру отдаём
         // только номер fd (оно переиспользует его при переподключении сессии).
@@ -1815,7 +1834,10 @@ private var lastVlessWsAlt: String? = null
         ensureCurrent(gen)
         val previous = tun
         val descriptor = buildTun(settings, rung)
-            ?: throw IllegalStateException("система отказала в создании VPN-интерфейса")
+            ?: throw IllegalStateException(
+                "система отказала в создании VPN-интерфейса (3 попытки; проверьте разрешение VPN " +
+                    "и отключите другое VPN-приложение)"
+            )
         // Если за время establish() нас вытеснили — не отдаём чужому потоку
         // наполовину созданный интерфейс, а закрываем свой дескриптор.
         if (generation.get() != gen) {
@@ -1993,12 +2015,40 @@ private var lastVlessWsAlt: String? = null
 
         applyAppFilter(builder, settings)
         applyRoutes(builder, settings)
-        return try {
-            builder.establish()
-        } catch (t: Throwable) {
-            Diag.error("tun", "establish() упал", t)
-            null
+        return establishTunWithRetry("Xray", builder)
+    }
+
+    /**
+     * `Builder.establish()` иногда возвращает null на долю секунды (система ещё
+     * закрывает прежний VPN/интерфейс или подтверждает разрешение). В отчёте
+     * 23.12 23:27:23 пять быстрых попыток подряд получили null, приложение
+     * успело объявить отказ и уйти на другой транспорт, а через 2 с тот же
+     * TUN поднялся с первого раза. Повторяем до 3 раз с паузой 350/700 мс и
+     * отдельно проверяем, не отозвано ли разрешение VpnService.prepare().
+     */
+    private fun establishTunWithRetry(label: String, builder: Builder): ParcelFileDescriptor? {
+        for (attempt in 1..3) {
+            try {
+                builder.establish()?.let { fd ->
+                    if (attempt > 1) Diag.info("tun", "$label: TUN поднят с попытки $attempt/3")
+                    return fd
+                }
+            } catch (t: Throwable) {
+                Diag.error("tun", "$label: establish() упал (попытка $attempt/3)", t)
+            }
+            val consent = runCatching { VpnService.prepare(this) }.getOrNull()
+            Diag.warn(
+                "tun",
+                "$label: establish() вернул null (попытка $attempt/3)" +
+                    if (consent != null) {
+                        " — системе не выдано разрешение VPN (откройте JB VPN и нажмите «Подключиться»)"
+                    } else {
+                        " — повторяю"
+                    }
+            )
+            if (attempt < 3) android.os.SystemClock.sleep(350L * attempt)
         }
+        return null
     }
 
     /** Split tunneling / RU-приложения. */
@@ -2513,23 +2563,34 @@ private var lastVlessWsAlt: String? = null
 
     /**
      * Следующий транспорт того же узла для фонового восстановления.
-     * Цикл: Reality → Hysteria 2 → WS+TLS → Reality. Используются только
-     * реально сохранённые ссылки (свойства последней заявки + prefs).
+     * На Wi-Fi цикл: Reality → Hysteria 2 → WS+TLS → Reality. На сотовой сети
+     * приоритет всегда WS+TLS (обычный HTTPS/443), затем Reality, затем
+     * Hysteria 2: UDP 8443 у операторов часто заблокирован. Используются только
+     * реально сохранённые ссылки (intent/prefs).
      */
     private fun nextFallbackTransport(current: String?, snap: AppSettings): Pair<String, String?>? {
+        fun linkFor(proto: String): String? = when (proto) {
+            PROTOCOL_VLESS -> lastVlessReality
+                ?: snap.resumeVless?.takeIf { it.contains("security=reality") }
+            PROTOCOL_HYSTERIA -> snap.resumeHysteria ?: lastHysteriaUrl
+            PROTOCOL_VLESS_WS -> snap.resumeVlessWs ?: snap.resumeVlessWsAlt
+                ?: lastVlessWs ?: lastVlessWsAlt
+            else -> null
+        }?.takeIf { it.isNotBlank() }
+
+        if (SystemVpn.isCellular(this)) {
+            for (proto in listOf(PROTOCOL_VLESS_WS, PROTOCOL_VLESS, PROTOCOL_HYSTERIA)) {
+                if (proto == current) continue
+                linkFor(proto)?.let { return proto to it }
+            }
+            return null
+        }
         val order = listOf(PROTOCOL_VLESS, PROTOCOL_HYSTERIA, PROTOCOL_VLESS_WS)
         val start = if (current == null) -1 else order.indexOf(current)
         for (step in 1..order.size) {
             val proto = order[(start + step + order.size) % order.size]
             if (proto == current) continue
-            val link = when (proto) {
-                PROTOCOL_VLESS -> lastVlessReality
-                    ?: snap.resumeVless?.takeIf { it.contains("security=reality") }
-                PROTOCOL_HYSTERIA -> lastHysteriaUrl ?: snap.resumeHysteria
-                PROTOCOL_VLESS_WS -> snap.resumeVlessWs ?: lastVlessWs
-                else -> null
-            }?.takeIf { it.isNotBlank() }
-            if (link != null) return proto to link
+            linkFor(proto)?.let { return proto to it }
         }
         return null
     }
@@ -2965,6 +3026,7 @@ private var lastVlessWsAlt: String? = null
                 // основной путь ошибки «Unable to resolve host lk.jbvpn.art» (отчёт
                 // 1.6.34): вот она и закрыта — без ожидания таймаута.
                 ResilientDns.clear()
+                ServiceLocator.api.resetNetworkState()
                 // Пул keep-alive контрольных клиентов тоже держит сокеты на прежний
                 // маршрут — иначе проба берёт мёртвое соединение и пишет «нет связи».
                 XrayTunnel.resetProbeClients()
@@ -2981,6 +3043,23 @@ private var lastVlessWsAlt: String? = null
                 if (network.networkHandle != proven) {
                     if (tunnelUplinkNetId.toLong() == network.networkHandle) tunnelUplinkNetId = 0
                     if (failedUplinkNetId.toLong() == network.networkHandle) failedUplinkNetId = 0
+                }
+                // Wi-Fi пропал, а сотовая уже активна: Android не обязана прислать
+                // onCapabilitiesChanged для уже существующей сети, поэтому раньше
+                // туннель оставался на мёртвом Wi-Fi до watchdog (десятки секунд).
+                // Даём ОС 700 мс выбрать новую сеть и сразу переподнимаем туннель.
+                val st = VpnState.state.value.status
+                if (st == ConnStatus.CONNECTED || st == ConnStatus.CONNECTING) {
+                    scope.launch {
+                        delay(700)
+                        val nowStatus = VpnState.state.value.status
+                        if ((nowStatus == ConnStatus.CONNECTED || nowStatus == ConnStatus.CONNECTING) &&
+                            currentPreferredTransports().isNotEmpty()
+                        ) {
+                            Diag.info("vpn", "сеть потеряна — переключаюсь на оставшуюся живую сеть")
+                            reconnectOnNetworkChange()
+                        }
+                    }
                 }
             }
         }
@@ -3095,7 +3174,7 @@ private var lastVlessWsAlt: String? = null
             // «Лучший» хост кабинета тоже привязан к прежней сети: на соте адрес,
             // отвечавший по Wi-Fi, может быть заблокирован. Начинаем перебор заново,
             // чтобы первым шёл billing на отдельном IP.
-            AppApi.resetPreferredHost()
+            ServiceLocator.api.resetNetworkState()
             XrayTunnel.resetProbeClients()
             TunnelProbe.resetClients()
         }
@@ -3235,7 +3314,7 @@ private var lastVlessWsAlt: String? = null
                 val snap = runCatching { ServiceLocator.prefs.snapshot() }.getOrNull()
                 val freshWs = snap?.resumeVlessWs?.takeIf { it.isNotBlank() } ?: lastVlessWs
                 val freshWsAlt = snap?.resumeVlessWsAlt?.takeIf { it.isNotBlank() } ?: lastVlessWsAlt
-                if (cellularNow && lastProtocol != PROTOCOL_HYSTERIA && !freshWs.isNullOrBlank() &&
+                if (cellularNow && !freshWs.isNullOrBlank() &&
                     (lastProtocol != PROTOCOL_VLESS_WS || lastVlessWs != freshWs ||
                         (!freshWsAlt.isNullOrBlank() && lastVlessWsAlt != freshWsAlt))
                 ) {
@@ -3533,9 +3612,9 @@ private var lastVlessWsAlt: String? = null
         // актуальный WS-хост (billing.jbvpn.ru), а lastVlessWs мог остаться от
         // прежней заявки (wss.jbvpn.art) и на соте уже не работать.
         val wsUrl = (settings.resumeVlessWs ?: lastVlessWs)?.takeIf { it.isNotBlank() }
-        val hysteriaActive = lastProtocol == PROTOCOL_HYSTERIA ||
-            url.startsWith("hysteria2://", ignoreCase = true)
-        if (cellular && !hysteriaActive && !wsUrl.isNullOrBlank() && url != wsUrl) {
+        // На соте даже ручную Hysteria 2 заменяем на WS+TLS: UDP 8443 у
+        // мобильных операторов часто режется, а быстрый путь обязан быть быстрым.
+        if (cellular && !wsUrl.isNullOrBlank() && url != wsUrl) {
             Diag.info(
                 "vpn",
                 "сеть стала сотовой — быстрое переподключение сразу на WS+TLS:443"

@@ -185,23 +185,50 @@ class PrefsStore(private val context: Context) {
      * тарифом — просто потому, что не смогло перечитать /config. С кэшем
      * интерфейс показывает последнее известное состояние, а не пустоту.
      */
-    suspend fun setConfigCache(json: String?) = edit {
+    suspend fun setConfigCache(json: String?, owner: String? = null) = edit {
         if (json.isNullOrBlank()) {
             it.remove(K_CONFIG)
             it.remove(K_CONFIG_AT)
+            it.remove(K_CONFIG_OWNER)
         } else {
             it[K_CONFIG] = json
             it[K_CONFIG_AT] = System.currentTimeMillis()
+            if (owner.isNullOrBlank()) it.remove(K_CONFIG_OWNER)
+            else it[K_CONFIG_OWNER] = owner.trim().lowercase()
         }
     }
 
-    /** Кэш /config: JSON и момент сохранения (мс). */
-    suspend fun configCache(): Pair<String, Long>? =
+    /**
+     * Кэш /config: JSON и момент сохранения (мс).
+     *
+     * [owner] — e-mail текущего аккаунта: кэш другого пользователя не отдаём,
+     * иначе после смены аккаунта без сети показывалась бы чужая подписка.
+     * Возраст не ограничиваем: актуальность тарифа определяется его expires_at
+     * в самой модели, а без сети последние известные данные лучше пустого экрана.
+     */
+    suspend fun configCache(owner: String? = null): Pair<String, Long>? =
         context.dataStore.data.catch { t ->
             if (t is IOException) emit(emptyPreferences()) else throw t
         }.map { p ->
-            p[K_CONFIG]?.let { json -> json to (p[K_CONFIG_AT] ?: 0L) }
+            val json = p[K_CONFIG]
+            val savedOwner = p[K_CONFIG_OWNER]
+            val want = owner?.trim()?.lowercase().orEmpty()
+            if (json == null) {
+                null
+            } else if (want.isNotEmpty() && !savedOwner.isNullOrBlank() && savedOwner != want) {
+                null
+            } else {
+                json to (p[K_CONFIG_AT] ?: 0L)
+            }
         }.first()
+
+    /** Очистить кэш аккаунта при явном выходе/смене пользователя. */
+    suspend fun clearAccountCache() = edit {
+        it.remove(K_CONFIG)
+        it.remove(K_CONFIG_AT)
+        it.remove(K_CONFIG_OWNER)
+        it.remove(K_DEVICES)
+    }
 
     /** Отметка «туннель должен быть поднят» — по ней работает самовосстановление. */
     suspend fun setWantConnected(v: Boolean) = edit { it[K_WANT] = v }
@@ -278,5 +305,6 @@ class PrefsStore(private val context: Context) {
         val K_DEVICES = stringPreferencesKey("devices_cache")
         val K_CONFIG = stringPreferencesKey("config_cache")
         val K_CONFIG_AT = longPreferencesKey("config_cache_at")
+        val K_CONFIG_OWNER = stringPreferencesKey("config_cache_owner")
     }
 }

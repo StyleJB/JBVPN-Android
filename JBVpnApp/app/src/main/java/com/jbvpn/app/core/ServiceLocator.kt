@@ -19,7 +19,7 @@ object ServiceLocator {
     val prefs: PrefsStore get() = prefsStore
     val api: AppApi get() = appApi
 
-    val auth: AuthRepository by lazy { AuthRepository(api, secure) }
+    val auth: AuthRepository by lazy { AuthRepository(api, secure, prefsStore) }
     val vpn: VpnRepository by lazy { VpnRepository(api, secure, prefsStore) }
 
     fun init(context: Context) {

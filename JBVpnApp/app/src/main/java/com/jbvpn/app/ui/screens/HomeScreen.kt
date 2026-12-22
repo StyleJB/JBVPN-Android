@@ -94,6 +94,7 @@ fun HomeScreen(
     val deviceGate by vm.deviceGate.collectAsState()
     val update by vm.update.collectAsState()
     val slowNode by vm.slowNode.collectAsState()
+    val loadError by vm.error.collectAsState()
 
     /*
      * Кнопка подключения неактивна, пока нечем подключаться:
@@ -200,24 +201,36 @@ fun HomeScreen(
             )
         }
 
-        // Подключаться нечем — объясняем причину и отправляем за тарифом на сайт.
-        // Во время подключения карточку не показываем: щит сейчас работает как «отмена».
+        // Подключаться нечем — объясняем причину. Если профиль вообще не загружен
+        // из-за сети/кабинета, не показываем ложное «Нужен активный тариф»:
+        // даём понятную ошибку и кнопку повтора.
+        // Во время подключения карточку не показываем: щит работает как «отмена».
         if (!canConnect && !connecting) {
             Spacer(Modifier.height(14.dp))
+            val noCabinet = !needsOvpnProfile && profile == null && !loadError.isNullOrBlank()
             NeonCard {
                 Text(
-                    text = if (needsOvpnProfile) "Нужен файл .ovpn" else "Нужен активный тариф",
+                    text = when {
+                        needsOvpnProfile -> "Нужен файл .ovpn"
+                        noCabinet -> "Нет связи с кабинетом"
+                        else -> "Нужен активный тариф"
+                    },
                     color = JBTextPrimary,
                     fontWeight = FontWeight.Medium
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = if (needsOvpnProfile) {
-                        "Выбран способ подключения OpenVPN. Возьмите .ovpn в «Мои файлы .ovpn» " +
-                            "в профиле — или переключитесь на JB VPN в настройках."
-                    } else {
-                        "Кнопка подключения станет активной сразу после оплаты тарифа. " +
-                            "Оформить можно на сайте jbvpn.art."
+                    text = when {
+                        needsOvpnProfile ->
+                            "Выбран способ подключения OpenVPN. Возьмите .ovpn в «Мои файлы .ovpn» " +
+                                "в профиле — или переключитесь на JB VPN в настройках."
+                        noCabinet ->
+                            "Не удалось получить подписку: ${loadError ?: "сервер не ответил"}. " +
+                                "Проверьте интернет (Wi-Fi или мобильные данные) и повторите — " +
+                                "приложение автоматически пробует все входы кабинета."
+                        else ->
+                            "Кнопка подключения станет активной сразу после оплаты тарифа. " +
+                                "Оформить можно на сайте jbvpn.art."
                     },
                     color = JBTextSecondary,
                     fontSize = 12.sp
@@ -225,15 +238,22 @@ fun HomeScreen(
                 Spacer(Modifier.height(10.dp))
                 TextButton(
                     onClick = {
-                        runCatching {
-                            context.startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse(PRICING_URL))
-                            )
+                        if (noCabinet) {
+                            vm.refresh(force = true)
+                        } else {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(PRICING_URL))
+                                )
+                            }
                         }
                     },
                     contentPadding = PaddingValues(0.dp)
                 ) {
-                    Text("Тарифы на сайте →", color = JBCyan, fontSize = 13.sp)
+                    Text(
+                        if (noCabinet) "Повторить" else "Тарифы на сайте →",
+                        color = JBCyan, fontSize = 13.sp
+                    )
                 }
             }
         }

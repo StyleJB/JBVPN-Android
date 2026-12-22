@@ -7,6 +7,7 @@ import com.jbvpn.app.data.net.ResendInfo
 import com.jbvpn.app.data.net.ResetInfo
 import com.jbvpn.app.data.net.ResetState
 import com.jbvpn.app.data.net.VerifyState
+import com.jbvpn.app.data.store.PrefsStore
 import com.jbvpn.app.data.store.SecureStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -17,7 +18,8 @@ import kotlinx.coroutines.withContext
  */
 class AuthRepository(
     private val api: AppApi,
-    private val secure: SecureStore
+    private val secure: SecureStore,
+    private val prefs: PrefsStore
 ) {
     suspend fun login(email: String, password: String): Result<Session> =
         withContext(Dispatchers.IO) {
@@ -77,7 +79,14 @@ class AuthRepository(
             runCatching { api.passwordResetConfirm(email.trim().lowercase(), code.trim(), password) }
         }
 
-    suspend fun logout() = withContext(Dispatchers.IO) { runCatching { api.logout() } }
+    suspend fun logout() = withContext(Dispatchers.IO) {
+        // Сначала забываем сессию и кэш аккаунта локально, чтобы «Выйти» не
+        // зависело от доступности кабинета. Серверный /logout — best-effort с
+        // коротким таймаутом (вызов всё равно очистит токен в store).
+        runCatching { api.logout() }
+        secure.clearSession()
+        runCatching { prefs.clearAccountCache() }
+    }
 
     /**
      * Забыть сеанс локально, не обращаясь к серверу.

@@ -475,11 +475,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Когда последний раз начинали обновление данных аккаунта (для resume/сети). */
     private var lastRefreshAt = 0L
 
-    /** Последний раз, когда сетевой колбэк просил обновление (антидребезг). */
-    private var lastNetRefreshAt = 0L
+    /** Текущая сетевая загрузка и отложенный повтор (не теряем refresh при смене сети). */
+    private var refreshJob: kotlinx.coroutines.Job? = null
+    private var refreshQueued = false
 
-    /** Предпочтительная физическая сеть на прошлом колбэке (wifi/cell/eth). */
-    private var lastNetKind: String? = null
+    /** Кэш уже показан в UI в этой сессии аккаунта. */
+    private var cacheShown = false
+
+    /** Отложенный refresh после смены физической сети. */
+    private var netRefreshJob: kotlinx.coroutines.Job? = null
+
+    /** Последняя наблюдавшаяся предпочтительная сеть (транспорт + handle + validated). */
+    private var lastNetKey: String? = null
 
     /**
      * Слежение за сетью на уровне UI.
@@ -516,72 +523,68 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Сеть сменилась. Сбрасываем «лучший» хост и DNS-кэш, затем перечитываем
-     * /config: на соте кабинет доступен через billing, а каталог узлов должен
-     * приехать с актуальным WS-хостом.
+     * Сеть сменилась. Отменяем текущий зависший refresh (его сокеты привязаны к
+     * прежней сети), сбрасываем пул соединений и DNS, затем перечитываем /config.
      *
-     * Реагируем только на смену ПРЕДПОЧТИТЕЛЬНОЙ сети, а не на каждый
-     * onCapabilitiesChanged: Android шлёт их и при изменении оценки полосы, и
-     * тогда приложение без нужды перечитывало бы /config и пинговало все узлы.
+     * Раньше здесь был баг: `lastNetKind` обновлялся ДО проверки 5-секундного
+     * антидребезга, а второй колбэк с тем же типом уже отбрасывался навсегда.
+     * Плюс refresh() при `_loading == true` молча игнорировался. В результате
+     * после быстрого Wi-Fi → LTE → Wi-Fi кабинет не перечитывался вовсе.
+     * Теперь отложенная задача всегда перезапускается на последнюю сеть, а
+     * принудительный refresh отменяет старый запрос и стартует новый.
      */
     private fun onNetworkChanged() {
-        val kind = preferredNetworkKind()
-        if (kind.isEmpty()) return
-        if (kind == lastNetKind) return
-        lastNetKind = kind
-        val now = System.currentTimeMillis()
-        if (now - lastNetRefreshAt < NET_REFRESH_DEBOUNCE_MS) return
-        lastNetRefreshAt = now
-        viewModelScope.launch {
+        val key = preferredNetworkKey()
+        if (key.isEmpty()) return
+        if (key == lastNetKey) return
+        lastNetKey = key
+        netRefreshJob?.cancel()
+        netRefreshJob = viewModelScope.launch {
             // Даём сети встать (адрес/DNS) — иначе первый запрос уйдёт в пустоту.
-            kotlinx.coroutines.delay(1_500)
-            AppApi.resetPreferredHost()
+            kotlinx.coroutines.delay(1_200)
+            Diag.info("api", "сеть изменилась ($key) — сбрасываю соединения и обновляю кабинет")
+            ServiceLocator.api.resetNetworkState()
             ResilientDns.clear()
-            refreshIfStale(0L)
+            refresh(force = true)
         }
     }
 
     /**
-     * Какая физическая сеть сейчас главная: проверенный Wi-Fi, иначе проверенная
-     * сотовая, иначе просто живая. Собственный TUN (TRANSPORT_VPN) исключён —
-     * иначе переподключение VPN выглядело бы как смена сети.
+     * Ключ предпочтительной физической сети: тип + networkHandle + validated.
+     * Собственный TUN (TRANSPORT_VPN) исключён. Валидация входит в ключ, чтобы
+     * повторять refresh, когда LTE из «есть, но не работает» становится живой.
      */
-    private fun preferredNetworkKind(): String {
+    private fun preferredNetworkKey(): String {
         val cm = networkManager() ?: return ""
         val nets = runCatching { cm.allNetworks }.getOrNull() ?: return ""
-        var wifi = false
-        var cell = false
-        var eth = false
-        var wifiOk = false
-        var cellOk = false
-        var ethOk = false
+        var best: Network? = null
+        var bestScore = -1
+        var bestValidated = false
         for (net in nets) {
             val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: continue
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
             if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-            val ok = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                wifi = true; wifiOk = wifiOk || ok
+            val transportScore = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 3
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 2
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 1
+                else -> 0
             }
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                cell = true; cellOk = cellOk || ok
-            }
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
-                eth = true; ethOk = ethOk || ok
+            if (transportScore == 0) continue
+            val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            val score = (if (validated) 10 else 0) + transportScore
+            if (score > bestScore) {
+                bestScore = score
+                best = net
+                bestValidated = validated
             }
         }
-        return when {
-            ethOk -> "eth"
-            wifiOk -> "wifi"
-            cellOk -> "cell"
-            eth -> "eth"
-            wifi -> "wifi"
-            cell -> "cell"
-            else -> ""
-        }
+        val chosen = best ?: return ""
+        return SystemVpn.describe(chosen, getApplication<Application>()) + if (bestValidated) ":v" else ":u"
     }
 
     override fun onCleared() {
+        runCatching { netRefreshJob?.cancel() }
         runCatching { networkManager()?.unregisterNetworkCallback(networkCallback) }
         super.onCleared()
     }
@@ -589,6 +592,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     init {
         // Однократное чтение защищённого хранилища: есть ли уже профиль .ovpn.
         _ovpnReady.value = !ServiceLocator.secure.ovpnProfile.isNullOrBlank()
+        // Фиксируем исходную сеть ДО регистрации callback, чтобы первый колбэк
+        // не считался «сменой сети» и не отменял стартовый refresh.
+        lastNetKey = preferredNetworkKey()
         refresh()
         registerNetworkWatch()
         observeTunnel()
@@ -645,6 +651,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * ключи и тариф прошлого пользователя.
      */
     fun clearAccount() {
+        refreshQueued = false
+        cacheShown = false
+        runCatching { refreshJob?.cancel() }
+        refreshJob = null
+        ServiceLocator.api.cancelInFlight()
         _servers.value = emptyList()
         _keys.value = null
         _devices.value = null
@@ -1101,14 +1112,57 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /* ---------------- Данные аккаунта ---------------- */
 
-    fun refresh() {
+    /**
+     * Применить /config к UI. [measure] = false для кэша: показываем подписку и
+     * список узлов сразу, не запуская сетевые пинги до ответа кабинета.
+     */
+    private suspend fun applyConfig(cfg: com.jbvpn.app.data.model.AppConfig, measure: Boolean) {
+        // Встроенные L2TP/IPsec-узлы не нужны в интерфейсе: приложение
+        // работает через VLESS, а «системный VPN» только путал список.
+        _servers.value = Maps.servers(cfg.servers).filter { !it.isBuiltin }
+        _profile.value = Maps.profile(cfg, ServiceLocator.secure.email)
+        // ВАЖНО: пустой блок devices не должен стирать уже показанные ключи.
+        // Иначе любой refresh() (старт, «потянуть вниз», фейловер при обрыве
+        // VPN) обнулял экран «Ключи» при живом ключе.
+        cfg.devices?.let { d ->
+            _devices.value = d
+            _keys.value = Maps.keys(d)
+        } ?: run {
+            if (_devices.value == null) {
+                repo.cachedDevices()?.let { d ->
+                    _devices.value = d
+                    _keys.value = Maps.keys(d)
+                }
+            }
+        }
+        _pricing.value = cfg.pricing
+        _conn.value = cfg.conn
+        if (measure && _servers.value.isNotEmpty()) pingAll()
+    }
+
+    /**
+     * Обновить данные кабинета.
+     *
+     * Порядок: 1) мгновенно показываем последний успешный /config из кэша —
+     * подписка и узлы видны сразу, даже без сети; 2) запускаем сетевой запрос
+     * (параллельный опрос всех входов, максимум 15 с); 3) при успехе обновляем
+     * кэш и UI. Повторный вызов во время загрузки не теряется: обычный ставится
+     * в очередь, force (смена сети) отменяет старый запрос и стартует новый.
+     */
+    fun refresh(force: Boolean = false) {
         // Сессия протухла / разлогинили — обновление «вслепую» вернуло бы пустые
-        // списки вместо ошибки. Кабинет просит войти заново (AutoRefresh).
+        // списки вместо ошибки. Кабинет просит войти заново.
         if (!ServiceLocator.secure.isLoggedIn) return
-        // Уже идёт загрузка: не плодим параллельные /config. Раньше пять
-        // одновременных вызовов (возврат в приложение + смена сети + экран)
-        // давали пять одинаковых таймаутов и «кабинет недоступен» в журнале.
-        if (_loading.value) return
+        if (refreshJob?.isActive == true) {
+            if (!force) {
+                refreshQueued = true
+                return
+            }
+            // Смена сети: старый запрос привязан к прежним сокетам — рвём его.
+            runCatching { refreshJob?.cancel() }
+            ServiceLocator.api.cancelInFlight()
+        }
+        refreshQueued = false
         lastRefreshAt = System.currentTimeMillis()
         // Аттестация клиента живёт отдельно от загрузки данных: медленная сеть
         // или отсутствие /attest не должны задерживать список серверов.
@@ -1119,56 +1173,59 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 /* никогда не мешаем основному сценарию */
             }
         }
-        viewModelScope.launch {
-            _loading.value = true
-            _error.value = null
-            repo.config()
-                .onSuccess { cfg ->
-                    // Встроенные L2TP/IPsec-узлы не нужны в интерфейсе: приложение
-                    // работает через VLESS, а «системный VPN» только путал список.
-                    _servers.value = Maps.servers(cfg.servers).filter { !it.isBuiltin }
-                    _profile.value = Maps.profile(cfg, ServiceLocator.secure.email)
-                    // ВАЖНО: пустой блок devices не должен стирать уже показанные
-                    // ключи. Иначе любой refresh() (старт, «потянуть вниз»,
-                    // фейловер при обрыве VPN) обнулял экран «Ключи» при живом
-                    // ключе — жалоба «перестаёт видеть действующие ключи».
-                    cfg.devices?.let { d ->
-                        _devices.value = d
-                        _keys.value = Maps.keys(d)
-                    } ?: run {
-                        if (_devices.value == null) {
-                            repo.cachedDevices()?.let { d ->
-                                _devices.value = d
-                                _keys.value = Maps.keys(d)
-                            }
-                        }
+        val job = viewModelScope.launch {
+            val me = coroutineContext[kotlinx.coroutines.Job]
+            try {
+                _loading.value = true
+                _error.value = null
+                // 1) Кэш — до сети, чтобы интерфейс не показывал «нет подписки»
+                //    в ожидании таймаута /config.
+                if (!cacheShown) {
+                    repo.cachedConfig()?.let { cached ->
+                        applyConfig(cached, measure = false)
+                        cacheShown = true
+                        Diag.info("api", "показаны последние данные кабинета из кэша (без ожидания сети)")
                     }
-                    _pricing.value = cfg.pricing
-                    _conn.value = cfg.conn
-                    if (_servers.value.isNotEmpty()) pingAll()
                 }
-                .onFailure { e ->
-                    // Фолбэк: если /config недоступен (например, сессия истекла) — только ноды.
-                    repo.servers()
-                        .onSuccess {
-                            _servers.value = it.filter { s -> !s.isBuiltin }
-                                .sortedBy { s -> if (s.ping <= 0) Int.MAX_VALUE else s.ping }
-                            pingAll()
-                        }
-                        .onFailure { e ->
-                            // Совсем нет сети: показываем последний известный
-                            // список ключей из кэша, а не пустой экран.
-                            if (_devices.value == null) {
-                                repo.cachedDevices()?.let { d ->
-                                    _devices.value = d
-                                    _keys.value = Maps.keys(d)
-                                }
+                // 2) Сеть. repo.config() сам вернёт кэш, если сеть совсем недоступна.
+                repo.config()
+                    .onSuccess { cfg ->
+                        applyConfig(cfg, measure = true)
+                        cacheShown = true
+                        _error.value = null
+                    }
+                    .onFailure { e ->
+                        // Фолбэк: если /config недоступен (например, сессия истекла) — только ноды.
+                        repo.servers()
+                            .onSuccess {
+                                _servers.value = it.filter { s -> !s.isBuiltin }
+                                    .sortedBy { s -> if (s.ping <= 0) Int.MAX_VALUE else s.ping }
+                                pingAll()
                             }
-                            _error.value = humanize(e)
-                        }
+                            .onFailure { e2 ->
+                                // Совсем нет сети: показываем последний известный
+                                // список ключей из кэша, а не пустой экран.
+                                if (_devices.value == null) {
+                                    repo.cachedDevices()?.let { d ->
+                                        _devices.value = d
+                                        _keys.value = Maps.keys(d)
+                                    }
+                                }
+                                _error.value = humanize(e2)
+                            }
+                    }
+            } finally {
+                if (refreshJob === me) {
+                    refreshJob = null
+                    _loading.value = false
+                    if (refreshQueued) {
+                        refreshQueued = false
+                        refresh()
+                    }
                 }
-            _loading.value = false
+            }
         }
+        refreshJob = job
     }
 
     /**
@@ -1240,10 +1297,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             // Выбранный узел перестал отвечать (оператор режет адрес/порт) — уходим на
-            // живой сами: иначе каждый вход начинается с мёртвого узла и человек теряет
-            // 40–60 секунд на пробу и лестницу TUN, прежде чем приложение переключится.
+            // живой сами, но ТОЛЬКО пока туннель не поднят/не поднимается: на соте
+            // один TCP-пинг до узла может не пройти при работающем VPN, и раньше
+            // приложение молча меняло выбранный узел (в отчёте 23.12 01:05:55
+            // Frankfurt→Helsinki без фактического обрыва). Это ломало следующий
+            // reconnect и выглядело как «само переключилось».
             val chosenId = settings.value.selectedServerId
-            if (chosenId != null) {
+            val vpnBusy = VpnState.state.value.status == ConnStatus.CONNECTED ||
+                VpnState.state.value.status == ConnStatus.CONNECTING
+            if (chosenId != null && !vpnBusy) {
                 val chosen = measured.firstOrNull { it.id == chosenId }
                 if (chosen != null && !chosen.isBuiltin && chosen.ping <= 0) {
                     val better = measured
@@ -1253,6 +1315,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         prefs.setSelectedServer(better.id)
                         prefs.setResume(better.ipAddress, better.port ?: 443,
                             linkFor(better) ?: better.vless)
+                        prefs.setResumeWs(better.vlessWs)
+                        prefs.setResumeWsAlt(better.vlessWsAlt)
+                        prefs.setResumeHysteria(better.hysteria)
                         Diag.warn(
                             "ui",
                             "узел «${chosen.title}» не отвечает — переключаюсь на «${better.title}»"
@@ -1324,6 +1389,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // (DE/US из РФ режутся), и приложение должно само уйти на живой узел
             // (см. pingAll), а не висеть на мёртвом до таймаута.
             prefs.setResume(server.ipAddress, server.port ?: 443, linkFor(server) ?: server.vless)
+            // Держим prefs всех транспортов выбранного узла синхронно с выбором:
+            // после смены сети/выгрузки процесса сервис читает их, а не только
+            // extras исходного intent (иначе мог остаться WS-путь прежней локации).
+            prefs.setResumeWs(server.vlessWs)
+            prefs.setResumeWsAlt(server.vlessWsAlt)
+            prefs.setResumeHysteria(server.hysteria)
             // Просим сервер закрепить узел за аккаунтом: он помечает узел основным
             // и присылает свежую персональную ссылку. Клиент на узле уже создан
             // (сервер выдаёт его на всех узлах сразу), поэтому переключение мгновенное.
@@ -1351,6 +1422,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             val freshLink = linkFor(chosen) ?: chosen.vless?.takeIf { it.isNotBlank() }
                             if (freshLink != null) {
                                 prefs.setResume(chosen.ipAddress, chosen.port ?: 443, freshLink)
+                                prefs.setResumeWs(chosen.vlessWs)
+                                prefs.setResumeWsAlt(chosen.vlessWsAlt)
+                                prefs.setResumeHysteria(chosen.hysteria)
                             }
                             val running = VpnState.state.value.status
                             if (running == ConnStatus.CONNECTED || running == ConnStatus.CONNECTING) {

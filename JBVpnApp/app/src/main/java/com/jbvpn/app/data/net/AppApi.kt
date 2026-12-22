@@ -17,8 +17,15 @@ import com.jbvpn.app.data.model.Session
 import com.jbvpn.app.data.model.SessionsInfo
 import com.jbvpn.app.data.model.VlessKey
 import com.jbvpn.app.data.store.SecureStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.CertificatePinner
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -26,9 +33,11 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 
@@ -91,30 +100,33 @@ class AppApi(private val store: SecureStore) {
          * Хосты кабинета по приоритету. Все обслуживают /app/v1 одним и тем же
          * бэкендом на биллинге, но живут на РАЗНЫХ IP.
          *
-         * 1.6.50: первым идёт billing.jbvpn.ru (191.223.137.131) — отдельный IP,
-         * не фронт s1. С лога 1.6.49 (realme, LTE) оператор резал все три прежних
-         * входа (jbvpn.art / jbvpn.ru / lk.jbvpn.art указывают на один и тот же
-         * 179.254.95.117), и приложение теряло аккаунт, подписку и каталог узлов,
-         * хотя обычный HTTPS в той же сети проходил. Прямой вход на биллинг эту
-         * единственную точку отказа убирает.
+         * 1.6.75: каждый вход — отдельный физический IP (через [ResilientDns.FIXED]),
+         * поэтому заблокированный оператором адрес или DNS не отрезает кабинет:
+         *   billing.jbvpn.ru:2053 → 85.198.69.11 (RU Beget, быстрый порт 2053)
+         *   billing.jbvpn.ru      → 85.198.69.11 (443)
+         *   jbvpn.ru              → 179.254.95.117 (s1 NL)
+         *   lk.jbvpn.ru           → 201.58.140.242 (standby)
+         *   www.jbvpn.ru          → 191.223.137.131 (relay)
+         *   jbvpn.art             → 62.217.177.27 (art edge)
+         *   jbvpn.online          → 185.225.34.141 (online edge)
          *
-         * Дальше — фронт s1 под разными SNI: если у оператора режется конкретный
-         * домен, соседний может остаться живым.
+         * GET-запросы (config/servers/devices/sessions/...) идут ко всем входам
+         * ПАРАЛЛЕЛЬНО: первый ответивший побеждает, остальные отменяются. Раньше
+         * перебор шёл последовательно по 20–30 с на вход — на соте с парой
+         * заблокированных IP «кабинет недоступен» висел минутами, и приложение
+         * показывало «нет подписки», хотя данные лежали в кэше.
+         *
+         * Для изменяющих POST-запросов (логин, поворот ключа, привязка слота)
+         * перебор остаётся последовательным: дублировать побочные эффекты нельзя.
          */
         private val HOSTS: List<String> = listOf(
-            // 2053 первым: на мобильных сетях, где оператор режет/тормозит TCP 443
-            // до наших IP, это единственный быстрый вход. Если 2053 закрыт,
-            // приложение уйдёт на 443 и запомнит его как рабочий.
             "https://billing.jbvpn.ru:2053",
             "https://billing.jbvpn.ru",
-            BuildConfig.API_BASE_URL.trimEnd('/'),
-            // Независимые входы на отдельных IP: .online (185.225.34.141)
-            // и art.jbvpn.ru (62.217.177.27). Если s1/домен .art недоступен,
-            // приложение продолжит работать через них.
-            "https://jbvpn.online",
-            "https://art.jbvpn.ru",
             "https://jbvpn.ru",
-            "https://lk.jbvpn.art"
+            "https://lk.jbvpn.ru",
+            "https://www.jbvpn.ru",
+            "https://jbvpn.art",
+            "https://jbvpn.online"
         ).distinct()
 
         /**
@@ -159,6 +171,32 @@ class AppApi(private val store: SecureStore) {
          */
         @Volatile
         var protectSocket: ((java.net.Socket) -> Boolean)? = null
+    }
+
+    /** Активные вызовы: смена сети/принудительный refresh отменяет зависшие. */
+    private val activeCalls: MutableSet<Call> = ConcurrentHashMap.newKeySet()
+
+    private fun rememberCall(call: Call): Call {
+        activeCalls.add(call)
+        return call
+    }
+
+    fun cancelInFlight() {
+        activeCalls.toList().forEach { runCatching { it.cancel() } }
+        activeCalls.clear()
+    }
+
+    /**
+     * Сеть сменилась (Wi-Fi → LTE и т.п.): забываем выбранный вход, рвём старые
+     * keep-alive соединения (они привязаны к прежней сети и будут «висеть» до
+     * таймаута) и сбрасываем DNS-кэш. Без этого после переключения сети первый
+     * /config уходил в мёртвые сокеты и приложение оставалось без подписки.
+     */
+    fun resetNetworkState() {
+        resetPreferredHost()
+        cancelInFlight()
+        runCatching { http.connectionPool.evictAll() }
+        ResilientDns.clear()
     }
 
     /**
@@ -244,23 +282,33 @@ class AppApi(private val store: SecureStore) {
         .add("lk.jbvpn.art", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
         .add("lk.jbvpn.art", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=")
         .add("lk.jbvpn.art", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=")
-        // jbvpn.ru (резервный вход с 1.6.35): лист CN=jbvpn.ru + YE2 + оба корня.
-        // Считано с живого сервера 30.11.2026. Лист живёт до 11.01.2027, но пин
-        // промежуточного/корневых остаётся валидным и после продления.
-        .add("jbvpn.ru", "sha256/VFZVgz8CMWbZAh+f5je0Qk8GvzPNxpzA+EaUL75nde0=")
+        // jbvpn.ru / www.jbvpn.ru: один лист с SAN jbvpn.ru,www.jbvpn.ru.
+        // Лист перевыпущен (до 13.03.2027), промежуточный YE1 + YE2 и корни.
+        .add("jbvpn.ru", "sha256/ILyjLmsU1nYNWzCnvvQOz2Admm1+WNJViJTjqmTt5to=")
+        .add("jbvpn.ru", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
         .add("jbvpn.ru", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
         .add("jbvpn.ru", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=")
         .add("jbvpn.ru", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=")
-        // art.jbvpn.ru (62.217.177.27) — временный третий вход, YE2.
+        .add("www.jbvpn.ru", "sha256/ILyjLmsU1nYNWzCnvvQOz2Admm1+WNJViJTjqmTt5to=")
+        .add("www.jbvpn.ru", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
+        .add("www.jbvpn.ru", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
+        .add("www.jbvpn.ru", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=")
+        .add("www.jbvpn.ru", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=")
+        // lk.jbvpn.ru (вход на standby 201.58.140.242): отдельный лист, YE1.
+        .add("lk.jbvpn.ru", "sha256/Ut2l/CNTId1Xas9ADl+oJ4jbHqnBywKiTZwoSf75PHU=")
+        .add("lk.jbvpn.ru", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
+        .add("lk.jbvpn.ru", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
+        .add("lk.jbvpn.ru", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=")
+        .add("lk.jbvpn.ru", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=")
+        // art.jbvpn.ru (62.217.177.27) — art edge, YE2.
         .add("art.jbvpn.ru", "sha256/hsqRFVYB9CD7yrVL7EKYX4Np+RZd+USv+qZAnRneUqY=")
         .add("art.jbvpn.ru", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
         .add("art.jbvpn.ru", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=")
         .add("art.jbvpn.ru", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=")
-        // billing.jbvpn.ru (прямой вход на биллинг с 1.6.50): отдельный IP и
-        // отдельный лист. Считано с живого сервера 05.12.2026; промежуточный и
-        // корневые — та же цепочка Let's Encrypt, что и у остальных входов.
+        // billing.jbvpn.ru (прямой вход на биллинг): отдельный IP и лист, YE1.
         .add("billing.jbvpn.ru", "sha256/zj5MdKf3bI2ftfK2uRRTHY9cQtViL0ppQ+HpKWgxJxk=")
         .add("billing.jbvpn.ru", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
+        .add("billing.jbvpn.ru", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
         .add("billing.jbvpn.ru", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=")
         .add("billing.jbvpn.ru", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=")
         .build()
@@ -271,12 +319,14 @@ class AppApi(private val store: SecureStore) {
         // Свой резолвер: системный DNS на мобильных сетях отдаёт «No address
         // associated with hostname» даже при живом интернете (см. ResilientDns).
         .dns(ResilientDns)
-        // Таймауты с запасом на мобильную сеть: в отчёте 1.6.53 соединение до
-        // billing:2053 иногда устанавливалось за 6.9 с (оператор теряет первый
-        // SYN). Прежние 6 с обрывали его и создавали ложное «кабинет недоступен».
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        // Таймауты на один вход. Раньше было 20/30 с и последовательный перебор
+        // семи хостов: на соте с блокировкой это превращалось в минуты ожидания.
+        // 14 с хватает даже на медленный первый SYN/TLS (6.9 с в отчёте 1.6.53),
+        // а параллельный GET-опрос всех входов укладывается в один такой лимит.
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(15, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -306,75 +356,139 @@ class AppApi(private val store: SecureStore) {
         return b
     }
 
-    private fun parse(resp: Response): JSONObject = resp.use { r ->
-        Json.envelope(r.body?.string().orEmpty())
-    }
+    private fun parse(resp: Response): JSONObject =
+        Json.envelope(resp.body?.string().orEmpty())
 
     private fun urlOn(host: String, path: String) = host + "/app/v1" + path
 
+    private fun logFailure(host: String, e: Throwable) {
+        if (e is CancellationException) return
+        // В журнале видно КАЖДЫЙ вход, который не ответил. Без этого «кабинет
+        // недоступен» скрывал, дошли ли мы до billing или оператор режет и его.
+        Diag.warn("api", "$host: ${e.javaClass.simpleName}: ${e.message}")
+    }
+
     /**
-     * Запрос с переходом на резервный хост.
+     * GET с ПАРАЛЛЕЛЬНЫМ опросом всех входов.
      *
-     * Переключаемся только на транспортных ошибках (нет DNS, reset, таймаут) и
-     * на 5xx: логические ответы сервера (ok:false, 4xx) — это норма, их отдаём
-     * как есть. Иначе «пропала связь с кабинетом» лечилось бы только сменой
-     * сети у пользователя.
+     * Все ссылки — один backend, но на разных IP/доменах. Раньше перебор шёл
+     * последовательно: один заблокированный IP стоил 20–30 с, и /config мог
+     * висеть минутами. Теперь запросы стартуют одновременно, побеждает первый
+     * успешный ответ, остальные вызовы сразу отменяются. Логические ошибки
+     * сервера (ok=false, включая 401) — окончательный ответ и не затираются
+     * ответами других хостов; транспортные ошибки/5xx/HTML captive-портала
+     * (bad_response) игнорируются до первого живого входа.
      */
-    private suspend fun call(path: String, auth: Boolean, body: JSONObject? = null): JSONObject =
+    private suspend fun get(path: String, auth: Boolean = false): JSONObject = coroutineScope {
+        val order = (listOfNotNull(preferredHost) + HOSTS).distinct()
+        val results = Channel<Pair<String, Result<JSONObject>>>(Channel.UNLIMITED)
+        val calls = LinkedHashMap<String, Call>()
+        for (host in order) {
+            val call = http.newCall(req(urlOn(host, path), auth).get().build())
+            calls[host] = call
+            rememberCall(call)
+        }
+        val jobs = order.map { host ->
+            launch(Dispatchers.IO) {
+                val call = calls.getValue(host)
+                val result = runCatching {
+                    val resp = call.execute()
+                    resp.use { r ->
+                        if (r.code >= 500) throw IOException("HTTP ${r.code} from $host")
+                        parse(r)
+                    }
+                }
+                activeCalls.remove(call)
+                results.trySend(host to result)
+            }
+        }
+        try {
+            var received = 0
+            var last: Throwable? = null
+            while (received < order.size) {
+                val (host, result) = results.receive()
+                received++
+                val value = result.getOrNull()
+                if (value != null) {
+                    if (preferredHost != host) Diag.info("api", "кабинет: выбран вход $host")
+                    preferredHost = host
+                    return@coroutineScope value
+                }
+                val e = result.exceptionOrNull() ?: IOException("кабинет недоступен")
+                if (e is CancellationException) continue
+                if (e is ApiException && e.code != "bad_response") {
+                    // 401 = сервер не узнал наш токен (сеанс погашен/истёк/стёрт
+                    // в хранилище). Без явного выхода приложение оставалось на
+                    // экранах с пустым списком узлов и «подписка не активна».
+                    if (e.code == "unauthorized" && auth) {
+                        Diag.warn("api", "401 $path — сеанс недействителен")
+                        runCatching { onUnauthorized?.invoke(path) }
+                    }
+                    throw e
+                }
+                logFailure(host, e)
+                last = e
+            }
+            throw last ?: IOException("кабинет недоступен")
+        } finally {
+            // Сначала рвём сокеты, чтобы execute() разблокировался, затем задачи.
+            calls.values.forEach { runCatching { it.cancel() } }
+            jobs.forEach { it.cancel() }
+            results.close()
+            calls.values.forEach { activeCalls.remove(it) }
+        }
+    }
+
+    /**
+     * POST/изменяющие запросы: последовательный перебор входов. Дублировать
+     * побочные эффекты (логин, поворот ключа, привязка слота) нельзя. На каждый
+     * вход действует общий callTimeout 15 с; выбранный ранее живой вход идёт
+     * первым, поэтому обычный запрос не платит за перебор.
+     */
+    private suspend fun post(path: String, body: JSONObject, auth: Boolean = false): JSONObject =
         withContext(Dispatchers.IO) {
-            var last: Exception? = null
-            // Хост, ответивший в прошлый раз, пробуем первым: после блокировки
-            // основного домена иначе каждый запрос начинается с 15 с таймаута.
+            var last: Throwable? = null
             val order = (listOfNotNull(preferredHost) + HOSTS).distinct()
             for (host in order) {
+                if (!currentCoroutineContext().isActive) throw CancellationException()
+                var call: Call? = null
                 try {
-                    val b = req(urlOn(host, path), auth)
-                    val reqObj = if (body == null) {
-                        b.get().build()
-                    } else {
-                        b.post(body.toString().toRequestBody(jsonType)).build()
+                    val built = req(urlOn(host, path), auth)
+                        .post(body.toString().toRequestBody(jsonType))
+                        .build()
+                    val c = rememberCall(http.newCall(built))
+                    call = c
+                    val resp = c.execute()
+                    val parsed = resp.use { r ->
+                        if (r.code >= 500) throw IOException("HTTP ${r.code} from $host")
+                        parse(r)
                     }
-                    val resp = http.newCall(reqObj).execute()
-                    if (resp.code >= 500) {
-                        // Шлюз/апстрим прилёг — пробуем резерв, а не показываем 502.
-                        resp.close()
-                        last = java.io.IOException("HTTP ${resp.code} from $host")
+                    if (preferredHost != host) {
+                        Diag.info("api", "кабинет: выбран вход $host")
+                    }
+                    preferredHost = host
+                    return@withContext parsed
+                } catch (e: ApiException) {
+                    if (e.code == "bad_response") {
+                        // HTML/обрыв прокси, а не ответ нашего API — пробуем другой вход.
+                        logFailure(host, e)
+                        last = e
                         continue
                     }
-                    return@withContext try {
-                        val parsed = parse(resp)
-                        if (preferredHost != host) {
-                            Diag.info("api", "кабинет: выбран вход $host")
-                        }
-                        preferredHost = host
-                        parsed
-                    } catch (e: ApiException) {
-                        // 401 = сервер не узнал наш токен (сеанс погашен/истёк/стёрт
-                        // хранилище). Без явного выхода приложение оставалось на
-                        // экранах с пустым списком узлов и «подписка не активна» —
-                        // снаружи это выглядело как «пропали серверы и подписка».
-                        if (e.code == "unauthorized" && auth) {
-                            Diag.warn("api", "401 $path — сеанс недействителен")
-                            runCatching { onUnauthorized?.invoke(path) }
-                        }
-                        throw e
+                    if (e.code == "unauthorized" && auth) {
+                        Diag.warn("api", "401 $path — сеанс недействителен")
+                        runCatching { onUnauthorized?.invoke(path) }
                     }
-                } catch (e: java.io.IOException) {
-                    // В журнале видно КАЖДЫЙ вход, который не ответил. Без этого
-                    // «кабинет недоступен» скрывал, дошли ли мы до billing или
-                    // оператор режет и его, а виноватым выглядел последний хост.
-                    Diag.warn("api", "$host: ${e.javaClass.simpleName}: ${e.message}")
+                    throw e
+                } catch (e: IOException) {
+                    logFailure(host, e)
                     last = e
+                } finally {
+                    call?.let { activeCalls.remove(it) }
                 }
             }
-            throw last ?: java.io.IOException("кабинет недоступен")
+            throw last ?: IOException("кабинет недоступен")
         }
-
-    private suspend fun get(path: String, auth: Boolean = false): JSONObject =
-        call(path, auth)
-
-    private suspend fun post(path: String, body: JSONObject, auth: Boolean = false): JSONObject =
-        call(path, auth, body)
 
     /* ---------------- публичные ---------------- */
 

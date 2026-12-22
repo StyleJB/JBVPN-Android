@@ -25,20 +25,26 @@ class VpnRepository(
     private val secure: SecureStore,
     private val prefs: PrefsStore
 ) {
-    private companion object {
-        /**
-         * Сколько дней можно показывать сохранённый /config без связи.
-         * Две недели: тарифы и ключи не меняются чаще, а бесконечный кэш врал бы
-         * про истёкшую подписку.
-         */
-        const val CONFIG_CACHE_MAX_AGE_MS = 14L * 24 * 60 * 60 * 1000
+    /**
+     * Последний успешный /config из локального кэша — БЕЗ сети.
+     *
+     * Нужен для мгновенного показа подписки/узлов при холодном старте и при
+     * переключении на мобильную сеть: UI не должен ждать сетевой таймаут и
+     * показывать «Нет активной подписки», пока кабинет перечитывается.
+     * Актуальность тарифа считается по expires_at внутри Subscription.active.
+     */
+    suspend fun cachedConfig(): AppConfig? = withContext(Dispatchers.IO) {
+        val cached = prefs.configCache(secure.email) ?: return@withContext null
+        runCatching { Json.config(JSONObject(cached.first)) }.getOrNull()
     }
 
     /**
      * /config + локальный кэш блока devices.
      *
      * Кэш нужен, чтобы холодный старт без сети показывал последние известные
-     * ключи, а не «нет действующих ключей».
+     * подписку, ключи и узлы, а не «нет активной подписки». Сетевой вызов
+     * теперь параллельный (см. AppApi.get), поэтому при недоступном кабинете
+     * ожидание ограничено секундами, но кэш всё равно последний рубеж.
      */
     suspend fun config(): Result<AppConfig> =
         withContext(Dispatchers.IO) {
@@ -50,12 +56,11 @@ class VpnRepository(
                 // Кэшируем весь ответ: подписку, ключ, узлы и тарифы. Иначе при
                 // недоступном кабинете (LTE, блок DNS/SNI) интерфейс показывал
                 // «нет подписки» человеку с оплаченным тарифом.
-                prefs.setConfigCache(raw.toString())
+                prefs.setConfigCache(raw.toString(), secure.email)
                 Json.config(raw)
             }.recoverCatching { e ->
-                val cached = prefs.configCache() ?: throw e
+                val cached = prefs.configCache(secure.email) ?: throw e
                 val age = System.currentTimeMillis() - cached.second
-                if (age > CONFIG_CACHE_MAX_AGE_MS) throw e
                 Diag.warn(
                     "api",
                     "кабинет недоступен (${e.message}) — показываю последние известные " +
