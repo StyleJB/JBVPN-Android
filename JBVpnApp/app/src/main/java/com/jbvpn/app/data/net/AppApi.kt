@@ -100,31 +100,27 @@ class AppApi(private val store: SecureStore) {
          * Хосты кабинета по приоритету. Все обслуживают /app/v1 одним и тем же
          * бэкендом на биллинге, но живут на РАЗНЫХ IP.
          *
-         * 1.6.75: каждый вход — отдельный физический IP (через [ResilientDns.FIXED]),
-         * поэтому заблокированный оператором адрес или DNS не отрезает кабинет:
-         *   billing.jbvpn.ru:2053 → 85.198.69.11 (RU Beget, быстрый порт 2053)
-         *   billing.jbvpn.ru      → 85.198.69.11 (443)
-         *   jbvpn.ru              → 179.254.95.117 (s1 NL)
-         *   lk.jbvpn.ru           → 201.58.140.242 (standby)
-         *   www.jbvpn.ru          → 191.223.137.131 (relay)
-         *   jbvpn.art             → 62.217.177.27 (art edge)
-         *   jbvpn.online          → 185.225.34.141 (online edge)
+         * 1.6.76 (hotfix): только входы, которые проксируют в ОДИН backend
+         * (биллинг .11): сам billing.jbvpn.ru (2053/443), jbvpn.ru (s1 .117),
+         * jbvpn.art (art .27), jbvpn.online (online .141).
          *
-         * GET-запросы (config/servers/devices/sessions/...) идут ко всем входам
-         * ПАРАЛЛЕЛЬНО: первый ответивший побеждает, остальные отменяются. Раньше
-         * перебор шёл последовательно по 20–30 с на вход — на соте с парой
-         * заблокированных IP «кабинет недоступен» висел минутами, и приложение
-         * показывало «нет подписки», хотя данные лежали в кэше.
+         * lk.jbvpn.ru (.242 standby) и www.jbvpn.ru (.131 relay) исключены:
+         * на них запущены локальные копии jbcabinet со СВОИМИ SQLite-базами
+         * (/root/app/data/vpn.db), а не прокси на billing. Сессия, выданная
+         * billing, для них «неизвестна» → 401. Параллельный опрос таких копий
+         * мгновенно приводил к принудительному выходу из аккаунта.
          *
-         * Для изменяющих POST-запросов (логин, поворот ключа, привязка слота)
-         * перебор остаётся последовательным: дублировать побочные эффекты нельзя.
+         * GET-запросы идут ко всем входам ПАРАЛЛЕЛЬНО; 401 от одного входа
+         * считается окончательным только если ВСЕ входы ответили 401
+         * (см. get()/post()). Иначе достаточно одного живого primary/proxy.
+         *
+         * Для изменяющих POST-запросов перебор последовательный: дублировать
+         * побочные эффекты нельзя.
          */
         private val HOSTS: List<String> = listOf(
             "https://billing.jbvpn.ru:2053",
             "https://billing.jbvpn.ru",
             "https://jbvpn.ru",
-            "https://lk.jbvpn.ru",
-            "https://www.jbvpn.ru",
             "https://jbvpn.art",
             "https://jbvpn.online"
         ).distinct()
@@ -371,13 +367,17 @@ class AppApi(private val store: SecureStore) {
     /**
      * GET с ПАРАЛЛЕЛЬНЫМ опросом всех входов.
      *
-     * Все ссылки — один backend, но на разных IP/доменах. Раньше перебор шёл
+     * Все ссылки ведут в один backend на billing. Раньше перебор шёл
      * последовательно: один заблокированный IP стоил 20–30 с, и /config мог
      * висеть минутами. Теперь запросы стартуют одновременно, побеждает первый
-     * успешный ответ, остальные вызовы сразу отменяются. Логические ошибки
-     * сервера (ok=false, включая 401) — окончательный ответ и не затираются
-     * ответами других хостов; транспортные ошибки/5xx/HTML captive-портала
-     * (bad_response) игнорируются до первого живого входа.
+     * успешный ответ, остальные вызовы сразу отменяются.
+     *
+     * ВАЖНО (hotfix 1.6.76): 401 от отдельного входа НЕ является окончательным,
+     * пока не ответили 401 ВСЕ входы. Резервный/промежуточный прокси может
+     * смотреть в другую БД/кэш и ошибочно не знать валидную сессию; из-за
+     * мгновенного logout по одному такому 401 приложение выкидывало из
+     * аккаунта сразу после входа. Ждём успех от любого другого входа; logout
+     * только если ВСЕ входы ответили 401 (и ни один не дал сетевую ошибку).
      */
     private suspend fun get(path: String, auth: Boolean = false): JSONObject = coroutineScope {
         val order = (listOfNotNull(preferredHost) + HOSTS).distinct()
@@ -405,6 +405,7 @@ class AppApi(private val store: SecureStore) {
         try {
             var received = 0
             var last: Throwable? = null
+            var unauthorized = 0
             while (received < order.size) {
                 val (host, result) = results.receive()
                 received++
@@ -416,18 +417,24 @@ class AppApi(private val store: SecureStore) {
                 }
                 val e = result.exceptionOrNull() ?: IOException("кабинет недоступен")
                 if (e is CancellationException) continue
+                if (e is ApiException && e.code == "unauthorized" && auth) {
+                    // Возможен устаревший прокси/реплика: ждём остальные входы.
+                    unauthorized++
+                    logFailure(host, e)
+                    last = e
+                    continue
+                }
                 if (e is ApiException && e.code != "bad_response") {
-                    // 401 = сервер не узнал наш токен (сеанс погашен/истёк/стёрт
-                    // в хранилище). Без явного выхода приложение оставалось на
-                    // экранах с пустым списком узлов и «подписка не активна».
-                    if (e.code == "unauthorized" && auth) {
-                        Diag.warn("api", "401 $path — сеанс недействителен")
-                        runCatching { onUnauthorized?.invoke(path) }
-                    }
+                    // Реальный логический ответ API (не транспортная ошибка).
                     throw e
                 }
                 logFailure(host, e)
                 last = e
+            }
+            if (unauthorized > 0 && unauthorized == order.size) {
+                Diag.warn("api", "401 $path — сеанс недействителен на всех ${order.size} входах")
+                runCatching { onUnauthorized?.invoke(path) }
+                throw ApiException("unauthorized")
             }
             throw last ?: IOException("кабинет недоступен")
         } finally {
@@ -448,6 +455,7 @@ class AppApi(private val store: SecureStore) {
     private suspend fun post(path: String, body: JSONObject, auth: Boolean = false): JSONObject =
         withContext(Dispatchers.IO) {
             var last: Throwable? = null
+            var unauthorized = 0
             val order = (listOfNotNull(preferredHost) + HOSTS).distinct()
             for (host in order) {
                 if (!currentCoroutineContext().isActive) throw CancellationException()
@@ -476,8 +484,12 @@ class AppApi(private val store: SecureStore) {
                         continue
                     }
                     if (e.code == "unauthorized" && auth) {
-                        Diag.warn("api", "401 $path — сеанс недействителен")
-                        runCatching { onUnauthorized?.invoke(path) }
+                        // Не выходим из аккаунта по одному прокси: пробуем остальные,
+                        // logout только если ВСЕ входы ответили 401.
+                        unauthorized++
+                        logFailure(host, e)
+                        last = e
+                        continue
                     }
                     throw e
                 } catch (e: IOException) {
@@ -486,6 +498,11 @@ class AppApi(private val store: SecureStore) {
                 } finally {
                     call?.let { activeCalls.remove(it) }
                 }
+            }
+            if (unauthorized > 0 && unauthorized == order.size) {
+                Diag.warn("api", "401 $path — сеанс недействителен на всех ${order.size} входах")
+                runCatching { onUnauthorized?.invoke(path) }
+                throw ApiException("unauthorized")
             }
             throw last ?: IOException("кабинет недоступен")
         }

@@ -55,8 +55,8 @@ android {
         applicationId = "com.jbvpn.app"
         minSdk = 26          // Android 8.0 Oreo
         targetSdk = 34       // Android 14
-        versionCode = 135
-        versionName = "1.6.75"
+        versionCode = 136
+        versionName = "1.6.76"
 
         // Отпечаток ключа подписи, вычисленный при сборке (см. signingCertSha256).
         buildConfigField("String", "SIGNING_CERT_SHA256", "\"$signingCertSha256\"")

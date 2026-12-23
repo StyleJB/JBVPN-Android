@@ -64,25 +64,20 @@ object ResilientDns : Dns {
     /**
      * Жёсткая привязка доменов кабинета к проверенным IP.
      *
-     * Каждая строка — отдельный физический вход. Все имена отдают один и тот же
-     * /app/v1 на биллинге, а TLS-сертификат каждого имени валиден на его IP.
-     * Так оператор не может убрать кабинет блокировкой DNS или одного IP:
-     * AppApi опрашивает все входы параллельно и берёт первый ответивший.
+     * Только входы, проксирующие в общий backend (billing .11); у .242 standby
+     * и .131 relay собственные SQLite-копии vpn.db, поэтому сессии billing они
+     * не признают (401) — сюда их добавлять нельзя.
      *
      *  - billing.jbvpn.ru  → 85.198.69.11    (billing, RU Beget; порт 2053/443)
-     *  - jbvpn.ru          → 179.254.95.117  (s1 NL)
-     *  - lk.jbvpn.ru       → 201.58.140.242  (standby)
-     *  - www.jbvpn.ru      → 191.223.137.131 (relay)
-     *  - jbvpn.art         → 62.217.177.27   (art edge)
-     *  - jbvpn.online      → 185.225.34.141  (online edge)
+     *  - jbvpn.ru          → 179.254.95.117  (s1 NL → billing)
+     *  - jbvpn.art         → 62.217.177.27   (art edge → billing)
+     *  - jbvpn.online      → 185.225.34.141  (online edge → billing)
      *
      * При смене IP входа обновлять этот словарь и пины в AppApi.
      */
     private val FIXED: Map<String, List<String>> = mapOf(
         "billing.jbvpn.ru" to listOf("85.198.69.11"),
         "jbvpn.ru" to listOf("179.254.95.117"),
-        "lk.jbvpn.ru" to listOf("201.58.140.242"),
-        "www.jbvpn.ru" to listOf("191.223.137.131"),
         "jbvpn.art" to listOf("62.217.177.27"),
         "jbvpn.online" to listOf("185.225.34.141")
     )
