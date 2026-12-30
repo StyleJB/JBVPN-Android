@@ -224,10 +224,17 @@ private fun ServerRow(
         Column(horizontalAlignment = Alignment.End) {
             Text(
                 text = if (server.ping > 0) "${server.ping} мс" else "—",
-                color = pingColor(server.ping),
+                color = if (server.degraded) com.jbvpn.app.ui.theme.JBAmber else pingColor(server.ping),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium
             )
+            if (server.degraded) {
+                Text(
+                    text = "нестабилен",
+                    color = com.jbvpn.app.ui.theme.JBAmber,
+                    fontSize = 10.sp
+                )
+            }
             Spacer(Modifier.height(4.dp))
             if (isSelected) {
                 Icon(

@@ -45,7 +45,13 @@ data class ServerDto(
     /** Публичный IP узла — ожидаемый выход; сверяем с фактическим после подъёма. */
     val exitIp: String? = null,
     /** Жив ли узел (health-замер сервера) — мёртвые не показываем как рабочие. */
-    val online: Boolean = true
+    val online: Boolean = true,
+    /** Задержка узла по замеру сервера (мс); локальный [ping] может быть ещё не измерен. */
+    val latencyMs: Int = 0,
+    /** Потери пакетов до узла по замеру сервера (%), 0 — норма. */
+    val lossPct: Double = 0.0,
+    /** Узел отвечает, но канал деградировал (задержка/потери) — авто-выбор его обходит. */
+    val degraded: Boolean = false
 ) {
     val title: String get() = if (city.isNullOrBlank()) country else "$country · $city"
 
@@ -55,6 +61,16 @@ data class ServerDto(
     /** Готов ли узел к подключению: живой и с персональной ссылкой. */
     val isConnectable: Boolean get() = !isBuiltin && online &&
         (!vless.isNullOrBlank() || !vlessWs.isNullOrBlank())
+
+    /** Пинг для сортировки/авто-выбора: локальный, если он есть, иначе серверный. */
+    val effectivePing: Int get() = when {
+        ping > 0 -> ping
+        latencyMs > 0 -> latencyMs
+        else -> Int.MAX_VALUE
+    }
+
+    /** Живой, не деградировавший узел, пригодный для авто-выбора (не builtin). */
+    val isStable: Boolean get() = !isBuiltin && online && !degraded
 }
 
 /** Устройство (персональный профиль .ovpn) в терминах старого экрана «Подключения». */
@@ -147,7 +163,11 @@ data class ServerInfo(
     /** Сколько клиентов на узле (свободнее — меньше). */
     val clients: Int = 0,
     /** Задержка узла по замеру сервера, мс. */
-    val latencyMs: Int = 0
+    val latencyMs: Int = 0,
+    /** Потери пакетов до узла по замеру сервера (%), 0 — норма. */
+    val lossPct: Double = 0.0,
+    /** Деградация канала по health-замеру сервера (высокая задержка/потери). */
+    val degraded: Boolean = false
 )
 
 /** Персональные параметры встроенного L2TP/IPsec (поле `conn` в /config). */
@@ -360,7 +380,10 @@ object Json {
                     exitIp = o.optString("exit_ip", ""),
                     online = o.optBoolean("online", true),
                     clients = o.optInt("clients", 0),
-                    latencyMs = o.optInt("latency_ms", 0)
+                    latencyMs = o.optInt("latency_ms", 0),
+                    lossPct = if (o.isNull("loss_pct")) 0.0 else
+                        o.optDouble("loss_pct", 0.0).let { if (it.isNaN()) 0.0 else it },
+                    degraded = o.optBoolean("degraded", false)
                 )
             )
         }
@@ -549,7 +572,10 @@ object Maps {
             vlessWsAlt = s.vlessWsAlt.ifBlank { null },
             hysteria = s.hysteria.ifBlank { null },
             exitIp = s.exitIp.ifBlank { null },
-            online = s.online
+            online = s.online,
+            latencyMs = s.latencyMs,
+            lossPct = s.lossPct,
+            degraded = s.degraded
         )
     }
 

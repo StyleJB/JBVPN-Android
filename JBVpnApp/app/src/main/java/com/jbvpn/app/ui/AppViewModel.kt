@@ -604,6 +604,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             kotlinx.coroutines.delay(2_500)
             checkUpdate(force = false)
         }
+        // Раз в 5 минут тихо обновляем /config: online/degraded/loss_pct узлов
+        // должны быть свежими, иначе авто-выбор и failover не увидят деградацию
+        // канала до перезапуска приложения.
+        viewModelScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(5 * 60_000L)
+                if (ServiceLocator.secure.isLoggedIn) refresh(silent = true)
+            }
+        }
     }
 
     /**
@@ -763,7 +772,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val withWs = _servers.value
             .filter { !it.isBuiltin && it.online && !it.vlessWs.isNullOrBlank() && it.id !in failoverUsed }
         if (withWs.isEmpty()) return false
-        val next = withWs.minByOrNull { if (it.ping > 0) it.ping else Int.MAX_VALUE } ?: return false
+        val next = withWs.minWithOrNull(
+            compareBy<ServerDto>({ it.degraded }, { it.effectivePing })
+        ) ?: return false
         if (wsTotalTries >= MAX_WS_TOTAL) return false
         val gen = VpnState.generation()
         wsFailovers++
@@ -795,10 +806,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * @return true, если подключение к другому узлу действительно запущено.
      */
     private fun switchNode(st: VpnUiState): Boolean {
-        // Живые VLESS-узлы; в первую очередь те, у которых есть персональная ссылка
-        // (без неё подключение уйдёт общим ключом на сервер по умолчанию).
+        // Живые VLESS-узлы; в первую очередь стабильные (без деградации), у
+        // которых есть персональная ссылка (без неё подключение уйдёт общим
+        // ключом на сервер по умолчанию). Деградировавшие — только запасной путь.
         val live = _servers.value.filter { !it.isBuiltin && it.online }
-        val candidates = live.filter { !it.vless.isNullOrBlank() }.ifEmpty { live }
+        val stable = live.filter { !it.degraded }
+        val candidates = stable.filter { !it.vless.isNullOrBlank() }
+            .ifEmpty { live.filter { !it.vless.isNullOrBlank() } }
+            .ifEmpty { stable }
+            .ifEmpty { live }
         if (candidates.isEmpty()) return false
 
         val now = System.currentTimeMillis()
@@ -806,12 +822,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (current != null) failoverUsed += current.id
 
         val next = candidates
-            .filter { it.ping > 0 && it.id !in failoverUsed }
-            .minByOrNull { it.ping }
-            ?: candidates.firstOrNull { it.id !in failoverUsed }
+            .filter { it.id !in failoverUsed }
+            .minWithOrNull(compareBy<ServerDto>({ it.degraded }, { it.effectivePing }))
             ?: run {
                 // Перебрали всё — начинаем круг заново с лучшего по задержке.
-                val best = candidates.minByOrNull { it.ping } ?: return false
+                val best = candidates.minWithOrNull(
+                    compareBy<ServerDto>({ it.degraded }, { it.effectivePing })
+                ) ?: return false
                 failoverUsed.clear()
                 failoverUsed += best.id
                 best
@@ -904,8 +921,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // Сначала тот же узел; если у него WS нет — ближайший узел, где есть.
             val wsNode = current.takeIf { !it.vlessWs.isNullOrBlank() }
                 ?: _servers.value
-                    .filter { !it.isBuiltin && it.online && !it.vlessWs.isNullOrBlank() }
-                    .minByOrNull { if (it.ping > 0) it.ping else Int.MAX_VALUE }
+                    .filter { it.isStable && !it.vlessWs.isNullOrBlank() }
+                    .ifEmpty {
+                        _servers.value.filter {
+                            !it.isBuiltin && it.online && !it.vlessWs.isNullOrBlank()
+                        }
+                    }
+                    .minWithOrNull(compareBy<ServerDto>({ it.degraded }, { it.effectivePing }))
             if (wsNode != null) {
                 wsFailovers++
                 wsTotalTries++
@@ -992,8 +1014,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (mismatchSwitches >= MAX_MISMATCH_SWITCHES) return
         val candidates = _servers.value
-            .filter { !it.isBuiltin && it.online && !it.vless.isNullOrBlank() && it.id !in failoverUsed }
-        val next = candidates.minByOrNull { if (it.ping <= 0) Int.MAX_VALUE else it.ping } ?: return
+            .filter { it.isStable && !it.vless.isNullOrBlank() && it.id !in failoverUsed }
+            .ifEmpty {
+                _servers.value.filter {
+                    !it.isBuiltin && it.online && !it.vless.isNullOrBlank() && it.id !in failoverUsed
+                }
+            }
+        val next = candidates.minWithOrNull(
+            compareBy<ServerDto>({ it.degraded }, { it.effectivePing })
+        ) ?: return
         mismatchSwitches++
         lastFailoverAt = System.currentTimeMillis()
         Diag.warn(
@@ -1149,7 +1178,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * кэш и UI. Повторный вызов во время загрузки не теряется: обычный ставится
      * в очередь, force (смена сети) отменяет старый запрос и стартует новый.
      */
-    fun refresh(force: Boolean = false) {
+    fun refresh(force: Boolean = false, silent: Boolean = false) {
         // Сессия протухла / разлогинили — обновление «вслепую» вернуло бы пустые
         // списки вместо ошибки. Кабинет просит войти заново.
         if (!ServiceLocator.secure.isLoggedIn) return
@@ -1176,7 +1205,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val job = viewModelScope.launch {
             val me = coroutineContext[kotlinx.coroutines.Job]
             try {
-                _loading.value = true
+                if (!silent) _loading.value = true
                 _error.value = null
                 // 1) Кэш — до сети, чтобы интерфейс не показывал «нет подписки»
                 //    в ожидании таймаута /config.
@@ -1217,7 +1246,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 if (refreshJob === me) {
                     refreshJob = null
-                    _loading.value = false
+                    if (!silent) _loading.value = false
                     if (refreshQueued) {
                         refreshQueued = false
                         refresh()
@@ -1248,7 +1277,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     server.copy(ping = ping(server.ipAddress, server.port ?: 443))
                 }
             }.awaitAll()
-            _servers.value = measured.sortedBy { if (it.ping <= 0) Int.MAX_VALUE else it.ping }
+            _servers.value = measured.sortedWith(
+                compareBy<ServerDto>(
+                    { if (it.online) 0 else 1 },
+                    { if (it.degraded) 1 else 0 },
+                    { it.effectivePing }
+                )
+            )
 
             // Свежая ссылка из API авторитетнее сохранённой. После переезда узла
             // (смена IP и ключа Reality) в resume остаётся старая ссылка: ядро
@@ -1296,21 +1331,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
 
-            // Выбранный узел перестал отвечать (оператор режет адрес/порт) — уходим на
-            // живой сами, но ТОЛЬКО пока туннель не поднят/не поднимается: на соте
-            // один TCP-пинг до узла может не пройти при работающем VPN, и раньше
-            // приложение молча меняло выбранный узел (в отчёте 23.12 01:05:55
-            // Frankfurt→Helsinki без фактического обрыва). Это ломало следующий
-            // reconnect и выглядело как «само переключилось».
+            // Выбранный узел перестал отвечать (оператор режет адрес/порт) или
+            // (в авто-режиме) деградировал по health-замеру сервера — уходим на
+            // живой стабильный узел сами, но ТОЛЬКО пока туннель не поднят/не
+            // поднимается: на соте один TCP-пинг до узла может не пройти при
+            // работающем VPN, и раньше приложение молча меняло выбранный узел
+            // (в отчёте 23.12 01:05:55 Frankfurt→Helsinki без фактического обрыва).
+            // Это ломало следующий reconnect и выглядело как «само переключилось».
             val chosenId = settings.value.selectedServerId
             val vpnBusy = VpnState.state.value.status == ConnStatus.CONNECTED ||
                 VpnState.state.value.status == ConnStatus.CONNECTING
+            val autoMode = settings.value.autoServer
+            var autoSwitched = false
             if (chosenId != null && !vpnBusy) {
                 val chosen = measured.firstOrNull { it.id == chosenId }
-                if (chosen != null && !chosen.isBuiltin && chosen.ping <= 0) {
-                    val better = measured
-                        .filter { !it.isBuiltin && it.online && it.ping > 0 && !it.vless.isNullOrBlank() }
-                        .minByOrNull { it.ping }
+                val dead = chosen != null && !chosen.isBuiltin && chosen.ping <= 0
+                val degraded = chosen != null && !chosen.isBuiltin && autoMode &&
+                    (!chosen.online || chosen.degraded)
+                if (dead || degraded) {
+                    val stable = measured.filter {
+                        it.id != chosenId && it.isStable && !it.vless.isNullOrBlank()
+                    }
+                    val fallback = measured.filter {
+                        it.id != chosenId && !it.isBuiltin && it.online &&
+                            it.ping > 0 && !it.vless.isNullOrBlank()
+                    }
+                    val pool = if (degraded) stable else stable + fallback
+                    val better = pool.minByOrNull { it.effectivePing }
                     if (better != null) {
                         prefs.setSelectedServer(better.id)
                         prefs.setResume(better.ipAddress, better.port ?: 443,
@@ -1318,9 +1365,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         prefs.setResumeWs(better.vlessWs)
                         prefs.setResumeWsAlt(better.vlessWsAlt)
                         prefs.setResumeHysteria(better.hysteria)
+                        autoSwitched = true
                         Diag.warn(
                             "ui",
-                            "узел «${chosen.title}» не отвечает — переключаюсь на «${better.title}»"
+                            if (degraded)
+                                "узел «${chosen?.title}» деградировал — автовыбор переключает на «${better.title}»"
+                            else
+                                "узел «${chosen?.title}» не отвечает — переключаюсь на «${better.title}»"
                         )
                     }
                 }
@@ -1331,11 +1382,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // и молчать нечестно: Phoenix из РФ — это пол ~300 мс, Амстердам —
             // ~50 мс, и по логам с телефона видно min=301 / avg=1730.
             val pinnedId = settings.value.selectedServerId
-            if (pinnedId != null) {
+            if (pinnedId != null && !autoSwitched) {
                 val cur = measured.firstOrNull { it.id == pinnedId }
                 val best = measured
-                    .filter { !it.isBuiltin && it.online && it.ping > 0 && !it.vless.isNullOrBlank() }
-                    .minByOrNull { it.ping }
+                    .filter { it.isStable && it.ping > 0 && !it.vless.isNullOrBlank() }
+                    .minByOrNull { it.effectivePing }
                 if (cur != null && best != null && !cur.isBuiltin &&
                     cur.id != best.id && cur.ping > 0 &&
                     best.ping * 3 < cur.ping && cur.ping - best.ping >= 80
@@ -1344,12 +1395,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
 
-            if (settings.value.autoServer && settings.value.selectedServerId == null) {
-                // Автовыбор — только живые VLESS-ноды: builtin (L2TP) не поднимается
-                // ядром приложения, а мёртвый узел по health-замеру брать нельзя.
-                val live = _servers.value.filter { !it.isBuiltin && it.online }
-                (live.filter { it.ping > 0 && !it.vless.isNullOrBlank() }.minByOrNull { it.ping }
-                    ?: live.firstOrNull())?.let { prefs.setSelectedServer(it.id) }
+            if (autoMode && settings.value.selectedServerId == null && !autoSwitched) {
+                // Автовыбор — только живые стабильные VLESS-ноды: builtin (L2TP)
+                // не поднимается ядром приложения, а деградировавший/мёртвый узел
+                // брать нельзя. Если стабильных нет — берём лучший из оставшихся,
+                // чтобы не остаться без транспорта.
+                val stable = measured.filter { it.isStable }
+                val live = measured.filter { !it.isBuiltin && it.online }
+                val pick = stable.filter { !it.vless.isNullOrBlank() }
+                    .minByOrNull { it.effectivePing }
+                    ?: live.filter { !it.vless.isNullOrBlank() }
+                        .minByOrNull { it.effectivePing }
+                    ?: stable.minByOrNull { it.effectivePing }
+                    ?: live.minByOrNull { it.effectivePing }
+                    ?: measured.firstOrNull { !it.isBuiltin }
+                if (pick != null) {
+                    prefs.setSelectedServer(pick.id)
+                    Diag.info(
+                        "ui",
+                        "автовыбор: «${pick.title}» (${pick.effectivePing} мс" +
+                            (if (pick.degraded) ", деградация" else "") + ")"
+                    )
+                }
             }
         }
     }
@@ -1447,11 +1514,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             prefs.setAutoServer(true)
             // Builtin-узел (L2TP/IPsec) не поднимается приложением — в автовыбор не берём.
-            val live = _servers.value.filter { !it.isBuiltin && it.online }
-            val best = live.filter { it.ping > 0 && !it.vless.isNullOrBlank() }.minByOrNull { it.ping }
-                ?: live.minByOrNull { if (it.ping <= 0) Int.MAX_VALUE else it.ping }
-                ?: _servers.value.firstOrNull { !it.isBuiltin }
-            if (best != null) prefs.setSelectedServer(best.id)
+            // Сначала стабильные (online && !degraded) с персональной ссылкой, затем
+            // стабильные без ссылки, затем любые живые; внутри группы — меньше effectivePing.
+            val list = _servers.value
+            val stable = list.filter { it.isStable }
+            val live = list.filter { !it.isBuiltin && it.online }
+            val best = stable.filter { !it.vless.isNullOrBlank() }
+                .minByOrNull { it.effectivePing }
+                ?: live.filter { !it.vless.isNullOrBlank() }
+                    .minByOrNull { it.effectivePing }
+                ?: stable.minByOrNull { it.effectivePing }
+                ?: live.minByOrNull { it.effectivePing }
+                ?: list.firstOrNull { !it.isBuiltin }
+            if (best != null) {
+                prefs.setSelectedServer(best.id)
+                Diag.info(
+                    "ui",
+                    "автовыбор вручную: «${best.title}» (${best.effectivePing} мс" +
+                        (if (best.degraded) ", деградация" else "") + ")"
+                )
+            }
         }
     }
 
